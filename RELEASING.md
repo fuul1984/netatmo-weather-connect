@@ -36,15 +36,15 @@ Anschließend kann auf GitHub ein Release aus dem Tag `vX.Y.Z` erstellt werden. 
 
 Der Tag darf erst erstellt werden, wenn der Commit bereits exakt den zu veröffentlichenden Stand enthält. Ein einmal veröffentlichter Tag sollte nicht nachträglich auf einen anderen Commit verschoben werden.
 
-## Release Candidate 0.9.0
+## Validierter Release-Pfad zu 1.0.0
 
-0.9.0 dient insbesondere dazu, den realen Upgrade- und AutoUpdate-Weg vor 1.0.0 zu testen:
+Vor 1.0.0 wurde der reale Upgrade- und AutoUpdate-Weg praktisch getestet:
 
 ```text
-0.0.14 -> 0.9.0 -> spaeterer Testrelease -> 1.0.0
+0.0.14 -> 0.9.0 -> 0.9.1 -> 1.0.0
 ```
 
-Vor 1.0.0 sollen mindestens geprüft sein:
+Für 1.0.0 wurden folgende Punkte geprüft:
 
 - AutoUpdate erkennt die neue Version
 - Download des GitHub-Tag-Archivs funktioniert

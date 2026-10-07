@@ -59,7 +59,7 @@ do
 done
 # LoxBerry's installer does not guarantee that plugin.cfg remains in the plugin runtime folder.
 # Package version fallback is injected here at build time from the same central plugin.cfg.
-[ -n "$VER" ] || VER="0.9.1"
+[ -n "$VER" ] || VER="1.0.0"
 mkdir -p "$LBHOMEDIR/data/plugins/$ARGV3"
 printf '%s\n' "$VER" > "$LBHOMEDIR/data/plugins/$ARGV3/version"
 chmod 600 "$LBHOMEDIR/data/plugins/$ARGV3/version" 2>/dev/null || true

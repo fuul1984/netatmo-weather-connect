@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.0 – Stable
+
+- Erster stabiler Release von Netatmo Weather Connect.
+- Keine funktionalen Änderungen gegenüber dem erfolgreich getesteten Stand 0.9.1.
+- AutoUpdate 0.9.0 -> 0.9.1 über GitHub erfolgreich geprüft.
+- Upgrade-Sicherheit für Konfiguration, OAuth-/Token-Daten, UDP-Auswahl, Intervalle und Heartbeat-Einstellungen praktisch geprüft.
+- Scheduler/Worker, UDP-Versand und selbstständige Wiederaufnahme nach LoxBerry-Neustart erfolgreich geprüft.
+- Temporäre Netatmo-API-Fehler werden mit konfigurierbarer Heartbeat-Fehlerschwelle behandelt; Datenaktualität bleibt davon getrennt.
+- Stable- und Prerelease-Metadaten auf v1.0.0 aktualisiert.
+
 ## 0.9.1 – AutoUpdate-Test
 
 - Keine funktionalen Änderungen gegenüber 0.9.0.
