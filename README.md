@@ -2,7 +2,7 @@
 
 Netatmo Weather Connect integriert Netatmo-Wetterstationen und deren Module in Loxone. Messwerte werden über die Netatmo-API abgerufen und ausgewählte Werte per UDP an einen in LoxBerry konfigurierten Miniserver übertragen.
 
-**Aktueller Release Candidate:** 0.9.0  
+**Aktueller Release Candidate:** 0.9.1  
 **Mindestversion:** LoxBerry 4.0.0  
 **Maintainer:** Peter Steiner
 
@@ -99,7 +99,7 @@ Neue Konfigurationswerte werden mit Defaults ergänzt, ohne bestehende Werte zu 
 `release.cfg` und `prerelease.cfg` liegen im `main`-Branch. Das eigentliche Installationsarchiv wird nicht durch eine GitHub Action gebaut. `ARCHIVEURL` verweist direkt auf das automatisch von GitHub bereitgestellte ZIP eines Git-Tags, zum Beispiel:
 
 ```text
-https://github.com/fuul1984/netatmo-weather-connect/archive/refs/tags/v0.9.0.zip
+https://github.com/fuul1984/netatmo-weather-connect/archive/refs/tags/v0.9.1.zip
 ```
 
 Dadurch genügt für einen Release ein sauberer Commit, der passende Git-Tag und optional die GitHub-Release-Seite.

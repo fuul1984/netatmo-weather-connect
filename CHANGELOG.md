@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1 – AutoUpdate-Test
+
+- Keine funktionalen Änderungen gegenüber 0.9.0.
+- Versions- und Release-Metadaten auf 0.9.1 aktualisiert.
+- Dient ausschließlich zur Prüfung des realen LoxBerry-AutoUpdates von 0.9.0 auf 0.9.1 sowie des Erhalts der bestehenden Konfiguration.
+
 ## 0.9.0 – Release Candidate
 
 Erster für die Veröffentlichung im Repository `fuul1984/netatmo-weather-connect` vorbereiteter Release Candidate.
