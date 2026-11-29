@@ -2,7 +2,7 @@
 
 Netatmo Weather Connect integriert Netatmo-Wetterstationen und deren Module in Loxone. Messwerte werden über die Netatmo-API abgerufen und ausgewählte Werte per UDP an einen in LoxBerry konfigurierten Miniserver übertragen.
 
-**Aktuelle stabile Version:** 1.0.0  
+**Version dieses Quellstands:** 1.0.2  
 **Mindestversion:** LoxBerry 4.0.0  
 **Maintainer:** Peter Steiner
 
@@ -16,7 +16,7 @@ Netatmo Weather Connect integriert Netatmo-Wetterstationen und deren Module in L
 - OAuth mit automatischer Access-Token-Erneuerung über den Refresh Token
 - Heartbeat für Plugin-/API-Status
 - getrennte Aktualitätsprüfung der Messwerte
-- veraltete ausgewählte Messwerte als `-9999` übertragen
+- veraltete ausgewählte Messwerte mit konfigurierbaren typabhängigen Ersatzwerten übertragen
 - konfigurierbare Heartbeat-Fehlerschwelle für temporäre API-Aussetzer
 - Scheduler/Worker-Architektur mit Schutz gegen parallele Worker-Läufe
 - deutsche responsive Weboberfläche
@@ -33,7 +33,7 @@ LoxBerry Cron -> Scheduler -> Worker
 - **CGI:** Oberfläche, Einstellungen, Status, UDP-Auswahl und manuelle Aktionen
 - **Config:** persistente Plugin-Einstellungen
 - **Auth:** OAuth-/Tokenverwaltung
-- **Scheduler:** entscheidet anhand des konfigurierten Intervalls, wann ein Abruf fällig ist
+- **Scheduler:** sendet den Heartbeat jede Minute und startet den Worker nur zum konfigurierten Abrufintervall
 - **Worker:** API-Abruf, Datenverarbeitung, Aktualitätsprüfung und UDP-Versand
 - **UDP:** Übertragung an Loxone
 - **Logging:** zentrale Diagnose ohne Secrets
@@ -53,7 +53,7 @@ Attikawohnung.Bedroom.CO2=734
 Netatmo.Heartbeat=1
 ```
 
-Die Oberfläche bestimmt, welche erkannten Werte übertragen werden.
+Die Oberfläche bestimmt, welche erkannten Werte übertragen werden. Im Modus „Nur Änderungen“ werden aktuelle unveränderte Werte nach spätestens 10 Minuten zur UDP-Auffrischung erneut gesendet. Die UDP-Seite enthält konfigurierbare Ersatzwerte pro Messwerttyp für veraltete Messdaten.
 
 ## Heartbeat und Datenaktualität
 
@@ -64,9 +64,9 @@ Netatmo.Heartbeat=1
 Netatmo.Heartbeat=0
 ```
 
-Kurze temporäre API-Aussetzer können über **Heartbeat – Fehler bis Störung** entprellt werden. Standard ist 3; empfohlen wird nicht unter 3. Ein erfolgreicher API-Lauf setzt den Fehlerzähler sofort zurück.
+Kurze temporäre API-Aussetzer können über **Heartbeat – Fehler bis Störung** entprellt werden. Standard ist 3; empfohlen wird nicht unter 3. Ein erfolgreicher API-Lauf setzt den Fehlerzähler sofort zurück. Der Heartbeat wird jede Minute unabhängig vom Netatmo-API-Abruf gesendet und fällt auch bei zu lange ausbleibenden erfolgreichen API-Läufen auf `0`.
 
-Die Aktualität der Messwerte wird unabhängig davon anhand der Netatmo-Zeitstempel bewertet. Ist ein ausgewählter Wert älter als die konfigurierte Grenze, wird für diesen Wert `-9999` gesendet. Dadurch bedeutet ein erreichbarer API-Dienst nicht automatisch, dass alte Messwerte als aktuell gelten.
+Die Aktualität der Messwerte wird unabhängig davon anhand der Netatmo-Zeitstempel bewertet. Ist ein ausgewählter Wert älter als die konfigurierte Grenze, wird ein je Messwerttyp konfigurierbarer numerischer Ersatzwert gesendet. Dadurch bedeutet ein erreichbarer API-Dienst nicht automatisch, dass alte Messwerte als aktuell gelten.
 
 ## OAuth und Sicherheit
 
@@ -92,14 +92,14 @@ Bei einem Upgrade bleiben insbesondere erhalten:
 - Heartbeat-Einstellungen und Fehlerzustand
 - erkannte UDP-Werte und relevanter Laufzeitstatus
 
-Neue Konfigurationswerte werden mit Defaults ergänzt, ohne bestehende Werte zu überschreiben.
+Neue Konfigurationswerte werden mit Defaults ergänzt, ohne bestehende Werte zu überschreiben. Die bisherige standardmässige 1-MiB-Loggrenze wird auf 2,5 MiB angehoben. Das Log rotiert mit genau einer Sicherung `.log.1`; diese kann über den Reiter Log eingesehen werden.
 
 ## AutoUpdate ohne GitHub-Job
 
 `release.cfg` und `prerelease.cfg` liegen im `main`-Branch. Das eigentliche Installationsarchiv wird nicht durch eine GitHub Action gebaut. `ARCHIVEURL` verweist direkt auf das automatisch von GitHub bereitgestellte ZIP eines Git-Tags, zum Beispiel:
 
 ```text
-https://github.com/fuul1984/netatmo-weather-connect/archive/refs/tags/v1.0.0.zip
+https://github.com/fuul1984/netatmo-weather-connect/archive/refs/tags/v1.0.2.zip
 ```
 
 Dadurch genügt für einen Release ein sauberer Commit, der passende Git-Tag und optional die GitHub-Release-Seite.

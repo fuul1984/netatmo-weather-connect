@@ -24,6 +24,22 @@ cleanup_netatmo_cron() {
   done
 }
 cleanup_netatmo_cron
+# Safely disable known old suffixed duplicates, preserving their files/data.
+# Do NOT disable an intentional independent install with its own PLUGIN_FOLDER.
+for CF in "$LBHOMEDIR"/system/cron/cron.01min/netatmo-weather-connect_[0-9]*; do
+  [ -f "$CF" ] || continue
+  BASE=$(basename "$CF")
+  OLDLIB="$LBHOMEDIR/data/plugins/$BASE/netatmo_lib.py"
+  [ -f "$OLDLIB" ] || continue
+  if grep -Fq 'PLUGIN_FOLDER = "netatmo-weather-connect"' "$OLDLIB"; then
+    mkdir -p "$LBHOMEDIR/data/plugins/$ARGV3/disabled-cron"
+    DEST="$LBHOMEDIR/data/plugins/$ARGV3/disabled-cron/$BASE"
+    if [ -e "$DEST" ]; then
+      DEST="$DEST.$(date +%s)"
+    fi
+    mv -- "$CF" "$DEST" 2>/dev/null || true
+  fi
+done
 
 
 # Store the installed version for the CGI. The value is derived from plugin.cfg,
@@ -41,7 +57,7 @@ do
 done
 # LoxBerry's installer does not guarantee that plugin.cfg remains in the plugin runtime folder.
 # Package version fallback is injected here at build time from the same central plugin.cfg.
-[ -n "$VER" ] || VER="1.0.0"
+[ -n "$VER" ] || VER="1.0.2"
 mkdir -p "$LBHOMEDIR/data/plugins/$ARGV3"
 printf '%s\n' "$VER" > "$LBHOMEDIR/data/plugins/$ARGV3/version"
 chmod 600 "$LBHOMEDIR/data/plugins/$ARGV3/version" 2>/dev/null || true

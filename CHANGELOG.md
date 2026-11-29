@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.0.2 – 29.11.2026
+
+- Behebt das Zurücksetzen ausgewählter UDP-Werte mit Umlauten oder Sonderzeichen beim Speichern (z. B. `Büro`, `Außenmodule`).
+- Unicode-UDP-Schlüssel bleiben unverändert in `udp_selection.json` und bei der Übertragung an Loxone.
+- ASCII-sichere, aus UTF-8 kodierte Formularfeldnamen für die UDP-Auswahl; funktioniert unabhängig von der CGI-Zeichenkodierung.
+- Fehlende oder ungültige Formulareingaben werden abgewiesen, ohne die zuvor gespeicherte UDP-Auswahl zu überschreiben.
+- Alle Funktionen und persistenten Einstellungen von 1.0.1 bleiben unverändert.
+
+## 1.0.1 – 31.10.2026
+
+- Individuelle, numerische Ersatzwerte je Messwerttyp statt pauschal -9999; in UDP konfigurierbar.
+- Zeitstempel werden bei Veraltung nicht künstlich ersetzt; digitale Erreichbarkeit immer 0.
+- Heartbeat unabhängig von API-Worker-Lauf über den 1-Minuten-Scheduler, mit Fehlerschwelle.
+- Robusterer 5-Minuten-Abruf trotz Sekundenversatz des Cron-Schedulers.
+- Im Modus „Nur Änderungen“ gültige Werte spätestens nach 10 Minuten erneut senden.
+- Logrotation mit 2,5 MiB pro Datei und genau einer Sicherung (.log.1); beide in der UI lesbar.
+- Vorsichtige Bereinigung eindeutig erkannter alter `_NNN`-Cron-Duplikate.
+- Keine Änderung bestehender UDP-Namen; OAuth und Konfig bleiben erhalten.
+
 ## 1.0.0 – Stable
 
 - Erster stabiler Release von Netatmo Weather Connect.

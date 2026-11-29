@@ -36,7 +36,19 @@ def read_config(path=None):
         "ENABLED":"0", "USERNAME":"", "PASSWORD":"", "MINISERVER":"1",
         "UDPPORT":"5005", "LOCALTIME":"1", "INTERVAL":"5", "UDPENABLED":"1",
         "HEARTBEAT":"1", "HEARTBEAT_KEY":"Netatmo.Heartbeat", "HEARTBEAT_FAILURE_THRESHOLD":"3", "STALE_MINUTES":"15",
-        "SEND_MODE":"all", "LOG_MAX_KB":"1024", "AUTH_MODE":"auto"
+        "SEND_MODE":"all", "LOG_MAX_KB":"2560", "AUTH_MODE":"auto", "CHANGES_RESEND_MINUTES":"10",
+        "STALE_VAL_TEMPERATURE":"-30",
+        "STALE_VAL_HUMIDITY":"-1",
+        "STALE_VAL_CO2":"300",
+        "STALE_VAL_PRESSURE":"900",
+        "STALE_VAL_NOISE":"-1",
+        "STALE_VAL_RAIN":"-0.1",
+        "STALE_VAL_WIND":"-1",
+        "STALE_VAL_DIRECTION":"-1",
+        "STALE_VAL_BATTERY":"-1",
+        "STALE_VAL_RADIO":"-1",
+        "STALE_VAL_TREND":"-2",
+        "STALE_VAL_OTHER":"-1"
     }
     for k,v in defaults.items():
         if not cfg.has_option("NETATMO", k):
@@ -143,6 +155,82 @@ def normalize_value(sensor, raw, localtime=False):
     if isinstance(raw, bool):
         return "1" if raw else "0"
     return str(raw)
+
+
+def stale_replacement(sensor, cfg):
+    """Return a numeric Loxone-safe type-specific substitute, or None for timestamps.
+
+    No changes to the published key naming or boolean wire format.
+    """
+    name = str(sensor).lower()
+    if name in {"time_utc", "date_min_temp", "date_max_temp", "date_max_wind_str"}:
+        return None  # Never invent event timestamps
+    if name == "reachable":
+        return "0"  # Digital always 1/0
+    if name in {"temp_trend", "pressure_trend"}:
+        kind = "TREND"
+    elif name in {"temperature", "min_temp", "max_temp"}:
+        kind = "TEMPERATURE"
+    elif name == "humidity":
+        kind = "HUMIDITY"
+    elif name == "co2":
+        kind = "CO2"
+    elif name in {"pressure", "absolutepressure"}:
+        kind = "PRESSURE"
+    elif name == "noise":
+        kind = "NOISE"
+    elif name in {"rain", "sum_rain_1", "sum_rain_24"}:
+        kind = "RAIN"
+    elif name in {"windstrength", "guststrength", "max_wind_str"}:
+        kind = "WIND"
+    elif name in {"windangle", "gustangle", "max_wind_angle"}:
+        kind = "DIRECTION"
+    elif name == "battery_percent":
+        kind = "BATTERY"
+    elif name in {"wifi_status", "rf_status"}:
+        kind = "RADIO"
+    else:
+        kind = "OTHER"
+    value = cfg.get("NETATMO", "STALE_VAL_" + kind)
+    import re
+    if not re.fullmatch(r"-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", value.strip()):
+        raise ValueError("Ungültiger numerischer Ersatzwert für " + kind)
+    return value.strip()
+
+
+def plugin_log_event(cfg, level, message):
+    """Use the same bounded plugin log for the independent minute scheduler."""
+    import logging
+    from logging.handlers import RotatingFileHandler
+    try:
+        kb = max(256, min(10240, int(cfg.get("NETATMO", "LOG_MAX_KB", fallback="2560"))))
+    except (TypeError, ValueError):
+        kb = 2560
+    path = os.path.join(log_dir(), "netatmo-weather-connect.log")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    handler = RotatingFileHandler(path, maxBytes=kb*1024, backupCount=1, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    logger = logging.getLogger("netatmo.scheduler.event")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    logger.addHandler(handler)
+    try:
+        logger.log(level, "%s", message)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""  # Missing /proc is fine in a test environment
+
+
+def last_udp_sent_path():
+    return os.path.join(data_dir(), "last_udp_sent.json")
 
 
 def safe_key_part(v):

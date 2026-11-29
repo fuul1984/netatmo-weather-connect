@@ -3,6 +3,7 @@ import argparse
 import http.cookiejar
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import sys
 import time
@@ -25,18 +26,21 @@ class NetatmoTemporaryApiError(RuntimeError):
     pass
 
 
-def setup_logging(logfile):
+def setup_logging(logfile, configfile=None):
     os.makedirs(os.path.dirname(logfile) or ".", exist_ok=True)
-    logging.basicConfig(
-        filename=logfile,
-        filemode="a",
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-8s %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    cfg = read_config(configfile)
+    try:
+        kb = max(256, min(10240, int(cfg.get("NETATMO", "LOG_MAX_KB", fallback="2560"))))
+    except (TypeError, ValueError):
+        kb = 2560
+    logger = logging.getLogger()
+    logger.setLevel(logging.INFO)
+    handler = RotatingFileHandler(logfile, maxBytes=kb * 1024, backupCount=1, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(handler)
     console = logging.StreamHandler()
-    console.setLevel(logging.INFO)
-    logging.getLogger().addHandler(console)
+    console.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(console)
 
 
 def trim_log(path, max_kb):
@@ -377,6 +381,16 @@ def main(args):
         latest_current = 0
         last_values = load_json(last_values_path(), {})
         new_values = dict(last_values)
+        last_sent_state = load_json(last_udp_sent_path(), {})
+        boot = boot_id()
+        last_sent = last_sent_state.get("sent", {}) if last_sent_state.get("boot_id") == boot and boot else {}
+        if not isinstance(last_sent, dict):
+            last_sent = {}
+        new_sent = dict(last_sent)
+        try:
+            resend_seconds = max(60, int(cfg.get("NETATMO", "CHANGES_RESEND_MINUTES", fallback="10")) * 60)
+        except ValueError:
+            resend_seconds = 600
         send_mode = cfg.get("NETATMO", "SEND_MODE", fallback="all")
         selection = load_selection()
         udp = UdpSender(ip, port) if udp_enabled else None
@@ -391,20 +405,26 @@ def main(args):
                 return
             old = is_stale(ts, stale_minutes)
             if old:
-                value = "-9999"
                 stale += 1
-                logging.warning("Messwert veraltet: %s (Zeitstempel=%s) -> -9999", key, ts)
+                value = "0" if isinstance(raw, bool) else stale_replacement(sensor, cfg)
+                if value is None:
+                    logging.warning("Messwert veraltet: %s (Zeitstempel=%s) – Zeitstempel nicht ersetzt", key, ts)
+                    return
+                logging.warning("Messwert veraltet: %s (Zeitstempel=%s) – Ersatzwert %s", key, ts, value)
             else:
-                value = normalize_value(sensor, raw, localtime)
+                value = received_value
                 current += 1
                 try:
                     latest_current = max(latest_current, int(ts))
                 except Exception:
                     pass
             msg = f"{key}={value}"
-            if udp and (send_mode != "changes" or last_values.get(key) != value):
+            now = int(time.time())
+            due_again = now - int(last_sent.get(key, 0) or 0) >= resend_seconds
+            if udp and (send_mode != "changes" or last_values.get(key) != value or due_again):
                 udp.send(msg)
                 sent += 1
+                new_sent[key] = now
                 logging.info("UDP gesendet: %s", msg)
             new_values[key] = value
 
@@ -438,11 +458,9 @@ def main(args):
             save_selection(selection)
             save_discovered(discovered)
             atomic_write_json(last_values_path(), new_values)
+            if udp:
+                atomic_write_json(last_udp_sent_path(), {"boot_id": boot, "sent": new_sent})
             atomic_write_json(heartbeat_state_path(), {"consecutive_failures": 0, "updated_at": int(time.time())})
-            if udp and heartbeat:
-                udp.send(f"{hb_key}=1")
-                sent += 1
-                logging.info("UDP gesendet: %s=1", hb_key)
         finally:
             if udp:
                 udp.close()
@@ -504,12 +522,6 @@ def main(args):
                     "API-Fehler %d/%d – Heartbeat wird auf 0 gesetzt",
                     hb_failures, hb_failure_threshold,
                 )
-        if ip and udp_enabled and heartbeat:
-            try:
-                send_udp(f"{hb_key}={hb_value}", ip, port)
-                logging.info("UDP gesendet: %s=%d", hb_key, hb_value)
-            except Exception as hbexc:
-                logging.error("Heartbeat %d konnte nicht gesendet werden: %s", hb_value, hbexc)
         update_status(
             plugin_enabled=True,
             state="fehler",
@@ -528,12 +540,6 @@ def main(args):
             "consecutive_failures": hb_failure_threshold,
             "updated_at": int(time.time()),
         })
-        if ip and udp_enabled and heartbeat:
-            try:
-                send_udp(f"{hb_key}=0", ip, port)
-                logging.info("UDP gesendet: %s=0", hb_key)
-            except Exception as hbexc:
-                logging.error("Heartbeat 0 konnte nicht gesendet werden: %s", hbexc)
         update_status(
             plugin_enabled=True,
             state="fehler",
@@ -556,10 +562,6 @@ if __name__ == "__main__":
     p.add_argument("--logfile", default=os.path.join(log_dir(), "netatmo-weather-connect.log"))
     p.add_argument("--source", default="direct", choices=("scheduler", "manual", "direct"))
     args = p.parse_args()
-    setup_logging(args.logfile)
+    setup_logging(args.logfile, args.configfile)
     rc = main(args)
-    try:
-        trim_log(args.logfile, read_config(args.configfile).get("NETATMO", "LOG_MAX_KB"))
-    except Exception:
-        pass
     sys.exit(rc)

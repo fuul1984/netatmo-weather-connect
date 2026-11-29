@@ -7,6 +7,7 @@ use Config::Simple;
 use File::HomeDir;
 use HTML::Entities qw(encode_entities);
 use JSON::PP;
+use Encode qw(encode_utf8);
 use IO::Socket::INET;
 use POSIX qw(strftime);
 
@@ -29,6 +30,8 @@ my $msg=''; my $err='';
 sub read_json { my($f,$def)=@_; return $def unless -e $f; local $/; open my $h,'<',$f or return $def; my $t=<$h>; close $h; return eval{decode_json($t)} || $def; }
 sub write_json { my($f,$obj)=@_; my $tmp="$f.tmp.$$"; open my $h,'>',$tmp or die $!; print $h JSON::PP->new->utf8->pretty->canonical->encode($obj); close $h; chmod 0600,$tmp; rename $tmp,$f or die $!; }
 sub esc { return encode_entities(defined $_[0] ? $_[0] : ''); }
+# CGI form identifiers use ASCII only; JSON keys and UDP names stay unchanged.
+sub udp_form_field { my ($key)=@_; return 'u_'.unpack('H*', encode_utf8($key)); }
 sub fmt_time { my($v)=@_; return '—' unless $v && $v =~ /^\d+$/; return strftime('%d.%m.%Y %H:%M:%S',localtime($v)); }
 sub fmt_age { my($v)=@_; return '—' unless $v; my $d=time-$v; return int($d).' s' if $d<60; return int($d/60).' min' if $d<3600; return sprintf('%.1f h',$d/3600); }
 
@@ -126,12 +129,45 @@ if (($page eq 'settings') && param('save')) {
 if (($page eq 'udp') && param('save_udp')) {
   if (!csrf_ok()) { $err='Sicherheitsprüfung fehlgeschlagen. Seite neu laden und erneut versuchen.'; }
   else {
-  my $disc=read_json("$datafolder/discovered_udp.json",{}); my %sel;
-  for my $k (sort keys %$disc) { my $v=param('u_'.$k); $sel{$k}=(defined($v) && $v eq '1') ? JSON::PP::true : JSON::PP::false; }
-  eval { write_json("$home/config/plugins/$psubfolder/udp_selection.json",\%sel); }; $err=$@ if $@; $msg='UDP-Auswahl gespeichert.' unless $err;
+  my $disc=read_json("$datafolder/discovered_udp.json",{});
+  my $current=read_json("$home/config/plugins/$psubfolder/udp_selection.json",{});
+  my %sel=%$current;
+  for my $k (sort keys %$disc) {
+    my $v=param(udp_form_field($k));
+    if (!defined($v) || ($v ne '0' && $v ne '1')) {
+      $err='UDP-Auswahl unvollständig. Bitte Seite neu laden und erneut speichern.';
+      last;
+    }
+    $sel{$k}=($v eq '1') ? JSON::PP::true : JSON::PP::false;
+  }
+  unless ($err) {
+    eval { write_json("$home/config/plugins/$psubfolder/udp_selection.json",\%sel); };
+    $err=$@ if $@;
+    $msg='UDP-Auswahl gespeichert.' unless $err;
+  }
 }
 
   }
+
+if (($page eq 'udp') && param('save_replacements')) {
+  if (!csrf_ok()) { $err='Sicherheitsprüfung fehlgeschlagen. Seite neu laden und erneut versuchen.'; }
+  else {
+    my %types=(temperature=>'TEMPERATURE',humidity=>'HUMIDITY',co2=>'CO2',pressure=>'PRESSURE',noise=>'NOISE',rain=>'RAIN',wind=>'WIND',direction=>'DIRECTION',battery=>'BATTERY',radio=>'RADIO',trend=>'TREND',other=>'OTHER');
+    my %vals;
+    for my $key (keys %types) {
+      my $value=param('stale_'.$key);
+      if (!defined($value) || length($value)>16 || $value !~ /^-?(?:\d+(?:\.\d+)?|\.\d+)$/ || abs($value)>1000000) {
+        $err='Ersatzwerte müssen endliche numerische Werte sein.'; last;
+      }
+      $vals{$types{$key}}=$value;
+    }
+    if (!$err) {
+      for my $key (keys %vals) { $conf->param('NETATMO.STALE_VAL_'.$key,$vals{$key}); }
+      $conf->save(); chmod 0600,$cfgfile;
+      $msg='Ersatzwerte gespeichert.';
+    }
+  }
+}
 
 if ($page eq 'sync' && param('run')) {
   if (!csrf_ok()) { $err='Sicherheitsprüfung fehlgeschlagen. Seite neu laden und erneut versuchen.'; }
@@ -229,7 +265,7 @@ if ($page eq 'status') {
   print '<div class="stat"><b>Authentifizierung</b>'.($oauth?'<span class="ok">OAuth / Refresh aktiv</span>':'<span class="bad">Legacy – OAuth einrichten</span>');
   if ($oauth && $status->{oauth_token_expires_at}) { print '<br><span class="muted">Access Token bis: '.fmt_time($status->{oauth_token_expires_at}).'</span>'; }
   print '</div>';
-  print '<div class="stat"><b>Heartbeat</b>'.$hbtxt.(cv('HEARTBEAT','1') eq '1' ? '<br><span class="muted">API-Fehler in Folge: '.esc($status->{heartbeat_failures}||0).' / '.esc(cv('HEARTBEAT_FAILURE_THRESHOLD','3')).'</span>' : '').'</div>';
+  print '<div class="stat"><b>Heartbeat</b>'.$hbtxt.(cv('HEARTBEAT','1') eq '1' ? '<br><span class="muted">Zuletzt gesendet: '.fmt_time($status->{heartbeat_last_sent}).'<br>Status: '.(defined($status->{heartbeat_state}) ? esc($status->{heartbeat_state}) : '—').'<br>API-Fehler in Folge: '.esc($status->{heartbeat_failures}||0).' / '.esc(cv('HEARTBEAT_FAILURE_THRESHOLD','3')).'</span>' : '').'</div>';
   print '</div></div>';
 
   print '<div class="status-section"><h3>Datenaktualität</h3><div class="grid">';
@@ -281,7 +317,7 @@ elsif ($page eq 'settings') {
   print '<div class="row"><label>UDP aktiv</label><select name="udpenabled"><option value="1"'.($ue eq '1'?' selected':'').'>Ja</option><option value="0"'.($ue ne '1'?' selected':'').'>Nein</option></select></div>';
   print '<div class="row"><label>UDP-Port</label><input type="number" name="udpport" min="1" max="65535" value="'.esc(cv('UDPPORT','5005')).'"></div>';
   print '<div class="row"><label>Abrufintervall (Minuten)</label><input type="number" name="interval" min="1" max="1440" value="'.esc(cv('INTERVAL','5')).'"></div>';
-  print '<div class="row"><label>Aktualitätsgrenze (Minuten)</label><input type="number" name="stale" min="1" max="1440" value="'.esc(cv('STALE_MINUTES','15')).'"><div class="muted">Ältere Messwerte werden unter dem bisherigen UDP-Key als -9999 gesendet.</div></div>';
+  print '<div class="row"><label>Aktualitätsgrenze (Minuten)</label><input type="number" name="stale" min="1" max="1440" value="'.esc(cv('STALE_MINUTES','15')).'"><div class="muted">Ältere Messwerte erhalten die im Reiter UDP konfigurierten Ersatzwerte.</div></div>';
   print '<div class="row"><label>Heartbeat</label><select name="heartbeat"><option value="1"'.($hb eq '1'?' selected':'').'>Ja</option><option value="0"'.($hb ne '1'?' selected':'').'>Nein</option></select><div class="muted">Netatmo.Heartbeat meldet den Plugin/API-Status. Temporäre API-Fehler werden bis zur eingestellten Fehlerschwelle toleriert. Die Messwert-Aktualität bleibt davon unabhängig.</div></div>';
   print '<div class="row"><label>Heartbeat – Fehler bis Störung</label><input type="number" name="heartbeat_failure_threshold" min="1" max="20" value="'.esc(cv('HEARTBEAT_FAILURE_THRESHOLD','3')).'"><div class="muted">Anzahl aufeinanderfolgender temporärer API-Fehler, bevor der Heartbeat auf 0 gesetzt wird. Empfehlung: nicht unter 3, damit kurze Netatmo-Aussetzer keinen unnötigen Alarm auslösen.</div></div>';
   print '<div class="row"><label>Sendeverhalten</label><select name="send_mode"><option value="all"'.(cv('SEND_MODE','all') eq 'all'?' selected':'').'>Alle ausgewählten Werte</option><option value="changes"'.(cv('SEND_MODE','all') eq 'changes'?' selected':'').'>Nur Änderungen</option></select></div>';
@@ -291,11 +327,36 @@ elsif ($page eq 'settings') {
 elsif ($page eq 'udp') {
   my $disc=read_json("$datafolder/discovered_udp.json",{}); my $sel=read_json("$home/config/plugins/$psubfolder/udp_selection.json",{});
   print '<div class="card"><h2>UDP-Werte</h2><p class="muted">Bestehendes Format bleibt unverändert: <code>[Station].[Modul].[Sensor]=[Wert]</code></p>';
-  if(!keys %$disc){print '<p>Noch keine Werte erkannt. Bitte zuerst „Jetzt abrufen“ ausführen.</p>';} else { print '<form method="post"><input type="hidden" name="page" value="udp"><input type="hidden" name="save_udp" value="1"><input type="hidden" name="csrf" value="'.esc($csrf).'"><div class="udp-list">'; for my $k(sort keys %$disc){my $on=exists($sel->{$k})?$sel->{$k}:1; my $id='udp_'.unpack('H*',$k); print '<div class="udpitem"><span class="udp-key">'.esc($k).'</span><span><input type="hidden" id="'.esc($id).'" name="u_'.esc($k).'" value="'.($on?'1':'0').'"><button class="nw-switch" type="button" data-target="'.esc($id).'" data-on="'.($on?'1':'0').'" aria-label="UDP-Wert '.($on?'aktiv':'inaktiv').'" title="'.($on?'Aktiv':'Inaktiv').'"></button></span></div>';} print '</div><br><button class="btn" type="submit">UDP-Auswahl speichern</button></form><script>document.querySelectorAll(".nw-switch").forEach(function(b){b.addEventListener("click",function(){var i=document.getElementById(b.dataset.target);var on=i.value==="1"?"0":"1";i.value=on;b.dataset.on=on;b.title=on==="1"?"Aktiv":"Inaktiv";b.setAttribute("aria-label","UDP-Wert "+(on==="1"?"aktiv":"inaktiv"));});});</script>'; } print '</div>';
+  if(!keys %$disc){print '<p>Noch keine Werte erkannt. Bitte zuerst „Jetzt abrufen“ ausführen.</p>';} else { print '<form method="post"><input type="hidden" name="page" value="udp"><input type="hidden" name="save_udp" value="1"><input type="hidden" name="csrf" value="'.esc($csrf).'"><div class="udp-list">'; for my $k(sort keys %$disc){my $on=exists($sel->{$k})?$sel->{$k}:1; my $id='udp_'.unpack('H*',encode_utf8($k)); my $field=udp_form_field($k); print '<div class="udpitem"><span class="udp-key">'.esc($k).'</span><span><input type="hidden" id="'.esc($id).'" name="'.esc($field).'" value="'.($on?'1':'0').'"><button class="nw-switch" type="button" data-target="'.esc($id).'" data-on="'.($on?'1':'0').'" aria-label="UDP-Wert '.($on?'aktiv':'inaktiv').'" title="'.($on?'Aktiv':'Inaktiv').'"></button></span></div>';} print '</div><br><button class="btn" type="submit">UDP-Auswahl speichern</button></form><script>document.querySelectorAll(".nw-switch").forEach(function(b){b.addEventListener("click",function(){var i=document.getElementById(b.dataset.target);var on=i.value==="1"?"0":"1";i.value=on;b.dataset.on=on;b.title=on==="1"?"Aktiv":"Inaktiv";b.setAttribute("aria-label","UDP-Wert "+(on==="1"?"aktiv":"inaktiv"));});});</script>'; }
+  print '<div class="card"><details><summary style="cursor:pointer;font-weight:700;padding:8px 0">Ersatzwerte bei veralteten Messdaten konfigurieren</summary><h3>Ersatzwerte bei veralteten Messdaten</h3>';
+  print '<p class="muted">Bei Überschreitung der Aktualitätsgrenze wird unter dem bestehenden UDP-Namen ein typabhängiger Ersatzwert gesendet. Diese Werte erscheinen auch in Loxone-Statistiken. Zeitstempel werden nicht künstlich ersetzt. Digitale Erreichbarkeit wird immer als 0 gesendet.</p>';
+  print '<form method="post"><input type="hidden" name="page" value="udp"><input type="hidden" name="save_replacements" value="1"><input type="hidden" name="csrf" value="'.esc($csrf).'">';
+  print '<div class="row"><label>Temperatur (°C)</label><input type="number" step="any" name="stale_temperature" value="'.esc(cv('STALE_VAL_TEMPERATURE','-30')).'"></div>';
+  print '<div class="row"><label>Luftfeuchtigkeit (%)</label><input type="number" step="any" name="stale_humidity" value="'.esc(cv('STALE_VAL_HUMIDITY','-1')).'"></div>';
+  print '<div class="row"><label>CO₂ (ppm)</label><input type="number" step="any" name="stale_co2" value="'.esc(cv('STALE_VAL_CO2','300')).'"></div>';
+  print '<div class="row"><label>Luftdruck (hPa)</label><input type="number" step="any" name="stale_pressure" value="'.esc(cv('STALE_VAL_PRESSURE','900')).'"></div>';
+  print '<div class="row"><label>Geräusch (dB)</label><input type="number" step="any" name="stale_noise" value="'.esc(cv('STALE_VAL_NOISE','-1')).'"></div>';
+  print '<div class="row"><label>Regen (mm)</label><input type="number" step="any" name="stale_rain" value="'.esc(cv('STALE_VAL_RAIN','-0.1')).'"></div>';
+  print '<div class="row"><label>Wind und Böen</label><input type="number" step="any" name="stale_wind" value="'.esc(cv('STALE_VAL_WIND','-1')).'"></div>';
+  print '<div class="row"><label>Windrichtung (°)</label><input type="number" step="any" name="stale_direction" value="'.esc(cv('STALE_VAL_DIRECTION','-1')).'"></div>';
+  print '<div class="row"><label>Batterie (%)</label><input type="number" step="any" name="stale_battery" value="'.esc(cv('STALE_VAL_BATTERY','-1')).'"></div>';
+  print '<div class="row"><label>WLAN / Funk</label><input type="number" step="any" name="stale_radio" value="'.esc(cv('STALE_VAL_RADIO','-1')).'"></div>';
+  print '<div class="row"><label>Temperatur- und Drucktrend</label><input type="number" step="any" name="stale_trend" value="'.esc(cv('STALE_VAL_TREND','-2')).'"></div>';
+  print '<div class="row"><label>Sonstige Analogwerte</label><input type="number" step="any" name="stale_other" value="'.esc(cv('STALE_VAL_OTHER','-1')).'"></div>';
+  print '<button class="btn" type="submit">Ersatzwerte speichern</button></form></details></div>';
+  print '</div>';
 }
 elsif ($page eq 'sync') { print '<div class="card"><h2>Manueller Abruf</h2><p>Startet den Worker sofort, unabhängig vom Intervall.</p><form method="post"><input type="hidden" name="page" value="sync"><input type="hidden" name="run" value="1"><input type="hidden" name="csrf" value="'.esc($csrf).'"><button class="btn" type="submit">Netatmo jetzt abrufen</button></form></div>'; }
 elsif ($page eq 'udptest') { print '<div class="card"><h2>UDP-Test</h2><p>Sendet <code>Netatmo.UDPTest=1</code> an den konfigurierten Miniserver. Die produktiven Netatmo-Keys werden dadurch nicht verändert.</p><form method="post"><input type="hidden" name="page" value="udptest"><input type="hidden" name="test" value="1"><input type="hidden" name="csrf" value="'.esc($csrf).'"><button class="btn" type="submit">UDP-Test senden</button></form></div>'; }
-elsif ($page eq 'log') { my $lf="$logfolder/netatmo-weather-connect.log"; my $txt='Noch keine Logdatei vorhanden.'; if(-e $lf){open my $h,'<:encoding(UTF-8)',$lf; my @l=<$h>; close $h; @l=@l[-300..-1] if @l>300; $txt=join('',@l);} print '<div class="card"><h2>Log</h2><pre>'.esc($txt).'</pre></div>'; }
+elsif ($page eq 'log') {
+  my $previous=(param('previous')||'0') eq '1';
+  my $lf="$logfolder/netatmo-weather-connect.log".($previous?'.1':'');
+  my $txt='Noch keine Logdatei vorhanden.';
+  if(-e $lf && open(my $h,'<:encoding(UTF-8)',$lf)) {
+    my @l=<$h>; close $h; @l=@l[-300..-1] if @l>300; $txt=join('',@l);
+  }
+  print '<div class="card"><h2>Log</h2><p><a href="?page=log">Aktuelles Log</a> | <a href="?page=log&amp;previous=1">Vorheriges Log (.1)</a></p><pre>'.esc($txt).'</pre></div>';
+}
 print '</div>';
 
 # Native LoxBerry footer.
