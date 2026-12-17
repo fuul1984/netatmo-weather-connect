@@ -1,56 +1,35 @@
 # Releases erstellen
 
-Dieses Repository benötigt für Releases **keine GitHub Action und keinen speziellen Build-Job**. LoxBerry lädt das von GitHub automatisch erzeugte ZIP des jeweiligen Git-Tags.
+Das Repository benötigt für Releases keine GitHub Action und keinen speziellen Build-Job. LoxBerry lädt das automatisch erzeugte ZIP des jeweiligen Git-Tags.
 
 ## Vor einem Release
 
-1. Code, Regressionen und Security prüfen.
-2. Upgrade-Sicherheit prüfen: Auth/OAuth/Tokens, Miniserver, UDP-Auswahl, Intervalle, Pluginstatus, Gerätezuordnungen und Heartbeat-Einstellungen müssen erhalten bleiben.
-3. `plugin.cfg` -> `[PLUGIN] VERSION` auf die neue Version setzen.
-4. `release.cfg` bzw. bei einem getrennten Testkanal `prerelease.cfg` auf dieselbe Version und den passenden Tag aktualisieren.
-5. `CHANGELOG.md` und bei Bedarf `README.md` aktualisieren.
-6. Python- und Shell-Syntax sowie das Installationspaket prüfen.
+1. Regressionen, Security, Python-/Shell-Syntax, CGI, Paket und Update-Sicherheit prüfen.
+2. Sicherstellen, dass Config, OAuth-Tokens, Miniserver, UDP-Auswahl, Intervalle, Gerätezuordnungen und Heartbeat-Einstellungen erhalten bleiben.
+3. Versionsnummer zentral in `plugin.cfg` aktualisieren; generierte Fallback-Werte in postinstall/postupgrade aus dieser Version ableiten.
+4. `release.cfg` und `prerelease.cfg` auf die neue Version und den passenden Tag ausrichten (bei separaten Vorab-Versionen nur den Vorabkanal ändern).
+5. CHANGELOG, README, Release-Beschreibung und Wiki-Informationen aktualisieren.
+6. Den installierbaren ZIP-Stand mit dem freigegebenen Teststand vergleichen.
 
-## Tag und AutoUpdate
+## Git-Tag und AutoUpdate
 
-Für Version `X.Y.Z` werden folgende URLs verwendet:
+Für Version X.Y.Z gelten:
 
 ```text
 ARCHIVEURL=https://github.com/fuul1984/netatmo-weather-connect/archive/refs/tags/vX.Y.Z.zip
 INFOURL=https://github.com/fuul1984/netatmo-weather-connect/releases/tag/vX.Y.Z
 ```
 
-Danach:
+Die AutoUpdate-Metadaten auf main dürfen erst auf den neuen Tag verweisen, wenn Tag-Archiv und Release-Seite verfügbar sind. Praktischer Ablauf:
 
-```text
-git add .
-git commit -m "Release X.Y.Z"
-git push origin main
-git tag -a vX.Y.Z -m "Netatmo Weather Connect X.Y.Z"
-git push origin vX.Y.Z
-```
+1. Vom aktuellen main einen Release-Branch erstellen und alle vorbereiteten Dateien dort als gemeinsamen Stand committen.
+2. Tag vX.Y.Z auf genau diesem fertigen Commit erstellen und pushen.
+3. GitHub-Release aus dem Tag veröffentlichen, als stabil (kein Pre-Release) markieren und ZIP-Archiv prüfen.
+4. Release-Branch ohne Änderungen am Release-Stand nach main übernehmen. Damit werden beide AutoUpdate-Kanäle erst nach Verfügbarkeit des Archivs umgestellt.
+5. In LoxBerry ein AutoUpdate von der bisherigen stabilen Version und anschliessend API, OAuth, UDP, Heartbeat, Einstellungen sowie Reboot prüfen.
 
-Anschließend kann auf GitHub ein Release aus dem Tag `vX.Y.Z` erstellt werden. Ein separates ZIP-Release-Asset ist nicht erforderlich.
-
-## Wichtige Reihenfolge
-
-Der Tag darf erst erstellt werden, wenn der Commit bereits exakt den zu veröffentlichenden Stand enthält. Ein einmal veröffentlichter Tag sollte nicht nachträglich auf einen anderen Commit verschoben werden.
+Ein einmal veröffentlichter Tag wird nicht verschoben. Ein separates ZIP-Asset ist bei dieser Architektur nicht erforderlich; der GitHub-Quellcode-ZIP enthält die Plugin-Dateien.
 
 ## Validierter Release-Pfad zu 1.0.0
 
-Vor 1.0.0 wurde der reale Upgrade- und AutoUpdate-Weg praktisch getestet:
-
-```text
-0.0.14 -> 0.9.0 -> 0.9.1 -> 1.0.0
-```
-
-Für 1.0.0 wurden folgende Punkte geprüft:
-
-- AutoUpdate erkennt die neue Version
-- Download des GitHub-Tag-Archivs funktioniert
-- Upgrade läuft ohne Verlust der Konfiguration
-- OAuth/Refresh Token bleiben erhalten
-- Heartbeat-Schwelle bleibt erhalten
-- Scheduler/Worker starten nach Upgrade und Reboot zuverlässig
-- UDP-Versand funktioniert nach Upgrade und Reboot
-- keine alten direkten Cron-Auslöser tauchen wieder auf
+0.0.14 → 0.9.0 → 0.9.1 → 1.0.0 wurde praktisch geprüft (AutoUpdate, Konfiguration, OAuth, Scheduler/Worker, UDP, Reboot und Cron-Bereinigung).

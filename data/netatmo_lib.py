@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 import configparser
+import fcntl
+import logging
+from contextlib import contextmanager
+from logging.handlers import RotatingFileHandler
 import json
 import os
 import socket
@@ -9,6 +13,10 @@ from datetime import datetime
 
 PLUGIN_FOLDER = "netatmo-weather-connect"
 LOX_EPOCH = 1230768000
+
+
+class NetatmoConfigError(RuntimeError):
+    pass
 
 
 def lbpath(name, fallback=None):
@@ -28,7 +36,7 @@ def log_dir():
 
 
 def read_config(path=None):
-    cfg = configparser.ConfigParser()
+    cfg = configparser.ConfigParser(interpolation=None)
     cfg.read(path or config_path())
     if not cfg.has_section("NETATMO"):
         cfg.add_section("NETATMO")
@@ -36,7 +44,7 @@ def read_config(path=None):
         "ENABLED":"0", "USERNAME":"", "PASSWORD":"", "MINISERVER":"1",
         "UDPPORT":"5005", "LOCALTIME":"1", "INTERVAL":"5", "UDPENABLED":"1",
         "HEARTBEAT":"1", "HEARTBEAT_KEY":"Netatmo.Heartbeat", "HEARTBEAT_FAILURE_THRESHOLD":"3", "STALE_MINUTES":"15",
-        "SEND_MODE":"all", "LOG_MAX_KB":"2560", "AUTH_MODE":"auto", "CHANGES_RESEND_MINUTES":"10",
+        "SEND_MODE":"all", "LOG_MAX_KB":"2560", "LOG_LEVEL":"INFO", "AUTH_MODE":"auto", "CHANGES_RESEND_MINUTES":"10",
         "STALE_VAL_TEMPERATURE":"-30",
         "STALE_VAL_HUMIDITY":"-1",
         "STALE_VAL_CO2":"300",
@@ -105,10 +113,24 @@ def save_auth(auth):
 
 
 
+@contextmanager
+def file_mutex(path):
+    """Short interprocess mutex; file stays in place so inode identity is stable."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def update_status(**kwargs):
-    s = load_json(status_path(), {})
-    s.update(kwargs)
-    atomic_write_json(status_path(), s)
+    # Worker and minute scheduler can update distinct status fields concurrently.
+    with file_mutex(status_path() + ".flock"):
+        s = load_json(status_path(), {})
+        s.update(kwargs)
+        atomic_write_json(status_path(), s)
 
 
 def miniserver_ip(cfg):
@@ -126,7 +148,7 @@ def miniserver_ip(cfg):
         section = "MINISERVER" + msid
         if gc.has_section(section):
             return gc.get(section, "IPADDRESS", fallback=""), gc.get(section, "NAME", fallback=section)
-    raise RuntimeError("Konfigurierter Miniserver wurde in der LoxBerry-Grundkonfiguration nicht gefunden")
+    raise NetatmoConfigError("Konfigurierter Miniserver wurde in der LoxBerry-Grundkonfiguration nicht gefunden")
 
 
 def is_stale(ts, stale_minutes, now=None):
@@ -194,25 +216,49 @@ def stale_replacement(sensor, cfg):
     value = cfg.get("NETATMO", "STALE_VAL_" + kind)
     import re
     if not re.fullmatch(r"-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", value.strip()):
-        raise ValueError("Ungültiger numerischer Ersatzwert für " + kind)
+        raise NetatmoConfigError("Ungültiger numerischer Ersatzwert für " + kind)
     return value.strip()
 
 
-def plugin_log_event(cfg, level, message):
-    """Use the same bounded plugin log for the independent minute scheduler."""
-    import logging
-    from logging.handlers import RotatingFileHandler
+def log_level(cfg):
+    return logging.DEBUG if cfg.get("NETATMO", "LOG_LEVEL", fallback="INFO").upper() == "DEBUG" else logging.INFO
+
+
+class SharedRotatingFileHandler(RotatingFileHandler):
+    """Serialize every append/rotation, reopening after another process rotates."""
+    def emit(self, record):
+        try:
+            with file_mutex(self.baseFilename + ".flock"):
+                try:
+                    super().emit(record)
+                finally:
+                    if self.stream is not None:
+                        self.stream.close()
+                        self.stream = None
+        except Exception:
+            self.handleError(record)
+
+
+def make_log_handler(cfg, path):
     try:
         kb = max(256, min(10240, int(cfg.get("NETATMO", "LOG_MAX_KB", fallback="2560"))))
     except (TypeError, ValueError):
         kb = 2560
-    path = os.path.join(log_dir(), "netatmo-weather-connect.log")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    handler = RotatingFileHandler(path, maxBytes=kb*1024, backupCount=1, encoding="utf-8")
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    handler = SharedRotatingFileHandler(path, maxBytes=kb * 1024, backupCount=1,
+                                        encoding="utf-8", delay=True)
+    handler.setLevel(log_level(cfg))
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s", "%Y-%m-%d %H:%M:%S"))
+    return handler
+
+
+def plugin_log_event(cfg, level, message):
+    if level < log_level(cfg):
+        return
     logger = logging.getLogger("netatmo.scheduler.event")
-    logger.setLevel(logging.INFO)
+    logger.setLevel(log_level(cfg))
     logger.propagate = False
+    handler = make_log_handler(cfg, os.path.join(log_dir(), "netatmo-weather-connect.log"))
     logger.addHandler(handler)
     try:
         logger.log(level, "%s", message)
@@ -288,79 +334,97 @@ def save_discovered(discovered):
     atomic_write_json(os.path.join(data_dir(), "discovered_udp.json"), discovered)
 
 
-def _pid_alive(pid):
+# Kernel locks are independent from 1.0.2 PID files. The open descriptor,
+# not the file contents, owns the lock; process termination/reboot releases it.
+_LOCK_FDS = {}
+WORKER_TIMEOUT = 180
+WORKER_SKIPPED = 2
+
+
+def _legacy_owner(path, script):
+    """During a hot upgrade only a verified, still-running legacy script blocks."""
     try:
-        pid = int(pid)
-        if pid <= 0:
-            return False
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        # A process that exists but belongs to another user is still alive.
-        return True
-    except Exception:
-        return False
-
-
-def _acquire_pid_lock(path, max_age=86400):
-    """Atomically acquire a PID lock. Remove it only if its owner is gone."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    for _ in range(2):
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            try:
-                os.write(fd, (str(os.getpid()) + "\n").encode("ascii"))
-            finally:
-                os.close(fd)
-            return True
-        except FileExistsError:
-            try:
-                with open(path, "r", encoding="ascii", errors="ignore") as f:
-                    owner = int((f.read().strip() or "0").split()[0])
-            except Exception:
-                owner = 0
-            if owner and _pid_alive(owner):
-                return False
-            # Owner is gone or lock is malformed. Remove only a stale orphan.
-            try:
-                age = time.time() - os.path.getmtime(path)
-            except OSError:
-                continue
-            if owner == 0 and age < max_age:
-                return False
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return False
-    return False
-
-
-def _release_pid_lock(path):
-    """Release only a lock owned by the current process."""
-    try:
-        with open(path, "r", encoding="ascii", errors="ignore") as f:
-            owner = int((f.read().strip() or "0").split()[0])
-        if owner == os.getpid():
-            os.unlink(path)
-    except (FileNotFoundError, OSError, ValueError):
+        with open(path, "r", encoding="ascii") as handle:
+            pid = int(handle.read().strip())
+        if pid <= 0 or pid == os.getpid():
+            return None
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            args = handle.read().split(b"\0")
+        wanted = os.path.realpath(os.path.join(data_dir(), script))
+        # A reused PID belonging to an unrelated process is not a lock owner.
+        if any(os.path.realpath(os.fsdecode(arg)) == wanted for arg in args[1:] if arg.startswith(b"/")):
+            return pid
+    except (OSError, ValueError, UnicodeError):
         pass
+    return None
 
 
-def worker_lock():
-    return _acquire_pid_lock(lock_path())
+def _acquire_lock(path, legacy_path, script, source):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if path in _LOCK_FDS or _legacy_owner(legacy_path, script):
+        return False
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        # Metadata is diagnostic only; never used to grant or break the lock.
+        meta = json.dumps({"pid": os.getpid(), "started": int(time.time()), "source": source}) + "\n"
+        os.ftruncate(fd, 0)
+        os.write(fd, meta.encode("ascii"))
+        _LOCK_FDS[path] = fd
+        return True
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _release_lock(path):
+    fd = _LOCK_FDS.pop(path, None)
+    if fd is not None:
+        os.close(fd)  # flock automatically released, never unlink the inode
+
+
+def worker_flock_path():
+    return os.path.join(data_dir(), "worker.flock")
+
+
+def scheduler_flock_path():
+    return os.path.join(data_dir(), "scheduler.flock")
+
+
+def worker_lock(source="direct"):
+    return _acquire_lock(worker_flock_path(), lock_path(), "netatmo.py", source)
+
+
+def worker_lock_diagnostic():
+    owner = _legacy_owner(lock_path(), "netatmo.py")
+    if owner:
+        try:
+            age = max(0, int(time.time() - os.path.getmtime(lock_path())))
+            return f"Legacy-PID={owner}, Sperralter={age}s"
+        except OSError:
+            return f"Legacy-PID={owner}"
+    try:
+        meta = load_json(worker_flock_path(), {})
+        pid = int(meta["pid"])
+        age = max(0, int(time.time()) - int(meta["started"]))
+        source = meta.get("source")
+        source = source if source in ("scheduler", "manual", "direct") else "unbekannt"
+        return f"PID={pid}, Quelle={source}, Sperralter={age}s"
+    except (KeyError, TypeError, ValueError):
+        return "Sperrinhaber gerade nicht lesbar"
 
 
 def unlock_worker():
-    _release_pid_lock(lock_path())
+    _release_lock(worker_flock_path())
 
 
 def scheduler_lock():
-    return _acquire_pid_lock(scheduler_lock_path(), max_age=300)
+    return _acquire_lock(scheduler_flock_path(), scheduler_lock_path(), "scheduler.py", "scheduler")
 
 
 def unlock_scheduler():
-    _release_pid_lock(scheduler_lock_path())
+    _release_lock(scheduler_flock_path())

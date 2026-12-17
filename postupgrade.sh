@@ -22,9 +22,8 @@ if [ -f "$CFG" ]; then
   add STALE_MINUTES 15
   add SEND_MODE all
   add LOG_MAX_KB 2560
+  add LOG_LEVEL INFO
   add AUTH_MODE auto
-  # 1.0.1: migrate the historic 1 MiB default, keep explicitly different limits.
-  sed -i 's/^LOG_MAX_KB=1024$/LOG_MAX_KB=2560/' "$CFG"
   chmod 600 "$CFG" 2>/dev/null || true
 fi
 
@@ -82,7 +81,7 @@ do
 done
 # LoxBerry's installer does not guarantee that plugin.cfg remains in the plugin runtime folder.
 # Package version fallback is injected here at build time from the same central plugin.cfg.
-[ -n "$VER" ] || VER="1.0.2"
+[ -n "$VER" ] || VER="1.1.0"
 mkdir -p "$LBHOMEDIR/data/plugins/$ARGV3"
 printf '%s\n' "$VER" > "$LBHOMEDIR/data/plugins/$ARGV3/version"
 chmod 600 "$LBHOMEDIR/data/plugins/$ARGV3/version" 2>/dev/null || true

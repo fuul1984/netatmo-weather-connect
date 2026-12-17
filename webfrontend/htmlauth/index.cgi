@@ -98,15 +98,15 @@ if (($page eq 'settings') && param('save')) {
   my $hb=(param('heartbeat')||'0') eq '1' ? '1':'0';
   my $local=(param('localtime')||'0') eq '1' ? '1':'0';
   my $ms=param('miniserver')||''; my $port=param('udpport')||''; my $interval=param('interval')||''; my $stale=param('stale')||''; my $hb_failures=param('heartbeat_failure_threshold')||'';
-  my $mode=param('send_mode')||'all'; my $user=param('username')||''; my $pass=param('password')||'';
+  my $mode=param('send_mode')||'all'; my $loglevel=param('log_level')||cv('LOG_LEVEL','INFO'); my $user=param('username')||''; my $pass=param('password')||'';
   my $client_id=param('client_id')||''; my $client_secret=param('client_secret')||'';
   my $access_token=param('access_token')||''; my $refresh_token=param('refresh_token')||'';
   if (!valid_secret_input($client_id) || !valid_secret_input($client_secret) || !valid_secret_input($access_token) || !valid_secret_input($refresh_token)) { $err='Ungültige OAuth-Eingabe.'; }
-  elsif ($ms !~ /^\d+$/ || $port !~ /^\d+$/ || $port<1 || $port>65535 || $interval !~ /^\d+$/ || $interval<1 || $interval>1440 || $stale !~ /^\d+$/ || $stale<1 || $stale>1440 || $hb_failures !~ /^\d+$/ || $hb_failures<1 || $hb_failures>20 || $mode !~ /^(all|changes)$/) { $err='Ungültige Einstellung. Bitte Werte prüfen.'; }
+  elsif ($ms !~ /^\d+$/ || $port !~ /^\d+$/ || $port<1 || $port>65535 || $interval !~ /^\d+$/ || $interval<1 || $interval>1440 || $stale !~ /^\d+$/ || $stale<1 || $stale>1440 || $hb_failures !~ /^\d+$/ || $hb_failures<1 || $hb_failures>20 || $mode !~ /^(all|changes)$/ || $loglevel !~ /^(INFO|DEBUG)$/) { $err='Ungültige Einstellung. Bitte Werte prüfen.'; }
   else {
     $conf->param('NETATMO.ENABLED',$enabled); $conf->param('NETATMO.UDPENABLED',$udp); $conf->param('NETATMO.HEARTBEAT',$hb);
     $conf->param('NETATMO.LOCALTIME',$local); $conf->param('NETATMO.MINISERVER',$ms); $conf->param('NETATMO.UDPPORT',$port);
-    $conf->param('NETATMO.INTERVAL',$interval); $conf->param('NETATMO.STALE_MINUTES',$stale); $conf->param('NETATMO.HEARTBEAT_FAILURE_THRESHOLD',$hb_failures); $conf->param('NETATMO.SEND_MODE',$mode);
+    $conf->param('NETATMO.INTERVAL',$interval); $conf->param('NETATMO.STALE_MINUTES',$stale); $conf->param('NETATMO.HEARTBEAT_FAILURE_THRESHOLD',$hb_failures); $conf->param('NETATMO.SEND_MODE',$mode); $conf->param('NETATMO.LOG_LEVEL',$loglevel);
     $conf->param('NETATMO.USERNAME',$user);
     $conf->param('NETATMO.PASSWORD',$pass) if length($pass);
     $conf->param('NETATMO.HEARTBEAT_KEY','Netatmo.Heartbeat') unless cv('HEARTBEAT_KEY','');
@@ -173,8 +173,12 @@ if ($page eq 'sync' && param('run')) {
   if (!csrf_ok()) { $err='Sicherheitsprüfung fehlgeschlagen. Seite neu laden und erneut versuchen.'; }
   else {
   my $worker="$datafolder/netatmo.py"; my $log="$logfolder/netatmo-weather-connect.log";
-  my $rc=system('/usr/bin/python3',$worker,'--configfile',$cfgfile,'--logfile',$log,'--source','manual');
-  $msg = ($rc==0) ? 'Manueller Abruf abgeschlossen.' : 'Manueller Abruf mit Fehler beendet. Details im Log.'; $page='status';
+  my $rc=system('/usr/bin/timeout','--kill-after=5s','180s','/usr/bin/python3',$worker,'--configfile',$cfgfile,'--logfile',$log,'--source','manual');
+  if ($rc==0) { $msg='Manueller Abruf abgeschlossen.'; }
+  elsif ($rc==(2<<8)) { $err='Worker läuft bereits. Bitte den laufenden Abruf abwarten.'; }
+  elsif ($rc==(3<<8)) { $err='Plugin ist deaktiviert.'; }
+  else { $err='Manueller Abruf mit Fehler oder Zeitlimit beendet. Details im Log.'; }
+  $page='status';
 }
 
   }
@@ -280,6 +284,8 @@ if ($page eq 'status') {
   print '<div class="stat"><b>UDP-Telegramme</b>'.esc($status->{udp_sent}||0).'</div>';
   print '<div class="stat"><b>Nächster Abruf</b>'.fmt_time($status->{next_run}).'</div>';
   print '<div class="stat"><b>Abrufintervall</b>'.esc(cv('INTERVAL','5')).' min</div>';
+  print '<div class="stat"><b>Letzter Worker-Start</b>'.fmt_time($status->{worker_started_at}).'</div>';
+  print '<div class="stat"><b>Letzte Worker-Laufzeit</b>'.(defined($status->{duration_ms})?sprintf('%.2f s',$status->{duration_ms}/1000):'—').'</div>';
   print '</div></div>';
 
   print '<div class="status-section"><h3>Erkannte Geräte & Werte</h3><div class="grid">';
@@ -321,6 +327,7 @@ elsif ($page eq 'settings') {
   print '<div class="row"><label>Heartbeat</label><select name="heartbeat"><option value="1"'.($hb eq '1'?' selected':'').'>Ja</option><option value="0"'.($hb ne '1'?' selected':'').'>Nein</option></select><div class="muted">Netatmo.Heartbeat meldet den Plugin/API-Status. Temporäre API-Fehler werden bis zur eingestellten Fehlerschwelle toleriert. Die Messwert-Aktualität bleibt davon unabhängig.</div></div>';
   print '<div class="row"><label>Heartbeat – Fehler bis Störung</label><input type="number" name="heartbeat_failure_threshold" min="1" max="20" value="'.esc(cv('HEARTBEAT_FAILURE_THRESHOLD','3')).'"><div class="muted">Anzahl aufeinanderfolgender temporärer API-Fehler, bevor der Heartbeat auf 0 gesetzt wird. Empfehlung: nicht unter 3, damit kurze Netatmo-Aussetzer keinen unnötigen Alarm auslösen.</div></div>';
   print '<div class="row"><label>Sendeverhalten</label><select name="send_mode"><option value="all"'.(cv('SEND_MODE','all') eq 'all'?' selected':'').'>Alle ausgewählten Werte</option><option value="changes"'.(cv('SEND_MODE','all') eq 'changes'?' selected':'').'>Nur Änderungen</option></select></div>';
+  print '<div class="row"><label>Log-Detailgrad</label><select name="log_level"><option value="INFO"'.(cv('LOG_LEVEL','INFO') eq 'INFO'?' selected':'').'>Normal (INFO)</option><option value="DEBUG"'.(cv('LOG_LEVEL','INFO') eq 'DEBUG'?' selected':'').'>Detailliert (DEBUG)</option></select><div class="muted">DEBUG protokolliert zusätzlich einzelne Messwerte, UDP-Telegramme und unveränderte Heartbeats.</div></div>';
   print '<div class="row"><label>Loxone-Zeitformat lokal</label><select name="localtime"><option value="1"'.($lt eq '1'?' selected':'').'>Ja</option><option value="0"'.($lt ne '1'?' selected':'').'>Nein</option></select></div>';
   print '<button class="btn" type="submit">Einstellungen speichern</button></form></div>';
 }
@@ -355,7 +362,7 @@ elsif ($page eq 'log') {
   if(-e $lf && open(my $h,'<:encoding(UTF-8)',$lf)) {
     my @l=<$h>; close $h; @l=@l[-300..-1] if @l>300; $txt=join('',@l);
   }
-  print '<div class="card"><h2>Log</h2><p><a href="?page=log">Aktuelles Log</a> | <a href="?page=log&amp;previous=1">Vorheriges Log (.1)</a></p><pre>'.esc($txt).'</pre></div>';
+  print '<div class="card"><h2>Log</h2><p>Detailgrad: ' . esc(cv('LOG_LEVEL','INFO')) . ' · Letzte 300 Zeilen je Datei</p><p><a href="?page=log">Aktuelles Log</a> | <a href="?page=log&amp;previous=1">Vorheriges Log (.1)</a></p><pre>'.esc($txt).'</pre></div>';
 }
 print '</div>';
 

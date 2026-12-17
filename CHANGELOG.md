@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.0 – Worker-Stabilität und Logging
+
+- Worker- und Scheduler-Sperren werden per Linux flock verwaltet. PID-Dateien aus 1.0.2 blockieren nur während eines tatsächlich noch laufenden alten Skripts; verwaiste oder wiederverwendete PIDs blockieren keine neuen Abrufe.
+- Scheduler startet einen kurzlebigen Worker-Prozess, ohne auf den API-Abruf zu warten. Der Minuten-Heartbeat und das reguläre Abrufintervall bleiben erhalten.
+- Worker-Zeitlimit: geordneter Abbruch nach 170 Sekunden, äußerer Timeout nach 180 Sekunden (bei Bedarf SIGKILL fünf Sekunden später). Abbruch-Erkennung und Diagnose im Status/Log.
+- INFO: Worker-Start, API-Abruf, Ergebnis, Geräte/Module/Werte/UDP-Anzahl, Laufzeit, Heartbeat-Wechsel. DEBUG: einzelne Messwerte, UDP-Telegramme und unveränderte Heartbeats.
+- Gemeinsame prozesssichere Rotation; der vorhandene Grenzwert pro Logdatei und eine Vorgängerdatei bleiben erhalten.
+- Neue Einstellung Log-Detailgrad, Standard INFO; unveränderte UDP-Namen, Heartbeat-Schwelle, Ersatzwerte, OAuth- und Update-Konfiguration.
+- Stable- und Prerelease-AutoUpdate verweisen auf den gemeinsamen Release-Tag v1.1.0.
+- Programmcode unverändert gegenüber dem im Vorfeld getesteten internen Build 1.0.3.
+
 ## 1.0.2 – 29.11.2026
 
 - Behebt das Zurücksetzen ausgewählter UDP-Werte mit Umlauten oder Sonderzeichen beim Speichern (z. B. `Büro`, `Außenmodule`).

@@ -2,7 +2,7 @@
 
 Netatmo Weather Connect integriert Netatmo-Wetterstationen und deren Module in Loxone. Messwerte werden über die Netatmo-API abgerufen und ausgewählte Werte per UDP an einen in LoxBerry konfigurierten Miniserver übertragen.
 
-**Version dieses Quellstands:** 1.0.2  
+**Version dieses Quellstands:** 1.1.0  
 **Mindestversion:** LoxBerry 4.0.0  
 **Maintainer:** Peter Steiner
 
@@ -53,7 +53,7 @@ Attikawohnung.Bedroom.CO2=734
 Netatmo.Heartbeat=1
 ```
 
-Die Oberfläche bestimmt, welche erkannten Werte übertragen werden. Im Modus „Nur Änderungen“ werden aktuelle unveränderte Werte nach spätestens 10 Minuten zur UDP-Auffrischung erneut gesendet. Die UDP-Seite enthält konfigurierbare Ersatzwerte pro Messwerttyp für veraltete Messdaten.
+Die Oberfläche bestimmt, welche erkannten Werte übertragen werden. Im Modus „Nur Änderungen“ werden aktuelle unveränderte Werte nach Ablauf des Auffrischungsintervalls (Standard 10 Minuten) beim nächsten regulären Abruf erneut gesendet. Die UDP-Seite enthält konfigurierbare Ersatzwerte pro Messwerttyp für veraltete Messdaten.
 
 ## Heartbeat und Datenaktualität
 
@@ -92,18 +92,27 @@ Bei einem Upgrade bleiben insbesondere erhalten:
 - Heartbeat-Einstellungen und Fehlerzustand
 - erkannte UDP-Werte und relevanter Laufzeitstatus
 
-Neue Konfigurationswerte werden mit Defaults ergänzt, ohne bestehende Werte zu überschreiben. Die bisherige standardmässige 1-MiB-Loggrenze wird auf 2,5 MiB angehoben. Das Log rotiert mit genau einer Sicherung `.log.1`; diese kann über den Reiter Log eingesehen werden.
+Neue Konfigurationswerte werden mit Defaults ergänzt, ohne bestehende Werte zu überschreiben. Die konfigurierte Loggrenze bleibt unverändert (Standard bei Neuinstallation 2560 KiB pro Datei). Das Log rotiert mit genau einer Sicherung `.log.1`; diese kann über den Reiter Log eingesehen werden.
 
 ## AutoUpdate ohne GitHub-Job
 
 `release.cfg` und `prerelease.cfg` liegen im `main`-Branch. Das eigentliche Installationsarchiv wird nicht durch eine GitHub Action gebaut. `ARCHIVEURL` verweist direkt auf das automatisch von GitHub bereitgestellte ZIP eines Git-Tags, zum Beispiel:
 
 ```text
-https://github.com/fuul1984/netatmo-weather-connect/archive/refs/tags/v1.0.2.zip
+https://github.com/fuul1984/netatmo-weather-connect/archive/refs/tags/v1.1.0.zip
 ```
 
-Dadurch genügt für einen Release ein sauberer Commit, der passende Git-Tag und optional die GitHub-Release-Seite.
+Der Tag muss auf den fertigen Release-Commit zeigen. Die Release-Seite und das Tag-Archiv werden vor der Aktivierung der neuen AutoUpdate-Metadaten auf main geprüft.
 
 ## Herkunft und Lizenz
 
 Das Projekt basiert auf dem veröffentlichten Netatmo-Weather-LoxBerry-Plugin von Michael Miklis und wurde für aktuelle LoxBerry-Versionen architektonisch und sicherheitstechnisch weiterentwickelt. Lizenz- und Herkunftshinweise befinden sich in `LICENSE.md`.
+
+
+## Logging und Worker-Diagnose ab 1.1.0
+
+Unter **Einstellungen → Log-Detailgrad** ist INFO (Normalbetrieb, Zusammenfassung pro Worker-Lauf) oder DEBUG (jedes empfangene Messwert-/UDP-Telegramm inklusive unverändertem Heartbeat) wählbar. Der Heartbeat wird weiterhin jede Minute gesendet; INFO zeigt nur die erstmalige Übertragung und Zustandsänderungen. Die UDP-Namen bleiben bestehen. Das Log behält eine Vorgängerdatei (.1); der vorhandene LOG_MAX_KB-Wert (Standard 2560 KiB pro Datei) bleibt beim Upgrade unverändert.
+
+Der Minuten-Scheduler startet den kurzlebigen API-Worker unabhängig vom Heartbeat. Kernel-Dateisperren (flock) werden beim Prozessende automatisch freigegeben. Lock-Dateien bleiben als Inode bestehen und dürfen im laufenden Betrieb nicht gelöscht werden. Bestehende PID-Dateien werden nur dann als Sperre behandelt, wenn das zugehörige alte Skript tatsächlich noch läuft. Der Worker besitzt ein begrenztes Zeitbudget; ein externer Timeout schützt zusätzlich vor blockierendem I/O.
+
+Der Worker beendet einen normalen Lauf deutlich vor dem Zeitlimit. Ist der Abruf blockiert, greift ein internes Zeitlimit nach 170 Sekunden und zusätzlich ein externer Timeout nach 180 Sekunden (mit fünf Sekunden Frist für die Zwangsbeendigung). Nach dem Prozessende ist die Kernel-Sperre frei. Der Scheduler wartet nicht auf den Worker und kann den Heartbeat weiter senden.

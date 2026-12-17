@@ -3,9 +3,9 @@ import argparse
 import http.cookiejar
 import json
 import logging
-from logging.handlers import RotatingFileHandler
 import os
 import sys
+import signal
 import time
 import urllib.error
 import urllib.parse
@@ -26,38 +26,28 @@ class NetatmoTemporaryApiError(RuntimeError):
     pass
 
 
+class NetatmoWorkflowError(RuntimeError):
+    """Controlled error message; never includes response bodies or credentials."""
+    pass
+
+
+class WorkerDeadlineError(NetatmoWorkflowError):
+    pass
+
+
+def deadline_handler(signum, frame):
+    raise WorkerDeadlineError("Worker-Zeitlimit erreicht oder Worker beendet")
+
+
 def setup_logging(logfile, configfile=None):
-    os.makedirs(os.path.dirname(logfile) or ".", exist_ok=True)
     cfg = read_config(configfile)
-    try:
-        kb = max(256, min(10240, int(cfg.get("NETATMO", "LOG_MAX_KB", fallback="2560"))))
-    except (TypeError, ValueError):
-        kb = 2560
     logger = logging.getLogger()
-    logger.setLevel(logging.INFO)
-    handler = RotatingFileHandler(logfile, maxBytes=kb * 1024, backupCount=1, encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s", "%Y-%m-%d %H:%M:%S"))
-    logger.addHandler(handler)
+    logger.setLevel(log_level(cfg))
+    logger.addHandler(make_log_handler(cfg, logfile))
     console = logging.StreamHandler()
+    console.setLevel(log_level(cfg))
     console.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s", "%Y-%m-%d %H:%M:%S"))
     logger.addHandler(console)
-
-
-def trim_log(path, max_kb):
-    try:
-        max_bytes = int(max_kb) * 1024
-        if os.path.getsize(path) <= max_bytes:
-            return
-        with open(path, "rb") as f:
-            f.seek(-max_bytes, os.SEEK_END)
-            data = f.read()
-        nl = data.find(b"\n")
-        if nl >= 0:
-            data = data[nl + 1 :]
-        with open(path, "wb") as f:
-            f.write(data)
-    except Exception:
-        pass
 
 
 def _cookie_path():
@@ -137,9 +127,9 @@ def _request(opener, url, data=None, timeout=15):
             raise NetatmoTemporaryApiError(
                 f"Netatmo vorübergehend nicht verfügbar (HTTP {exc.code})"
             ) from exc
-        raise RuntimeError(f"Netatmo HTTP-Fehler {exc.code} bei {urllib.parse.urlparse(url).path}") from exc
+        raise NetatmoWorkflowError(f"Netatmo HTTP-Fehler {exc.code} bei {urllib.parse.urlparse(url).path}") from exc
     except urllib.error.URLError as exc:
-        raise NetatmoTemporaryApiError(f"Netatmo Netzwerkfehler: {exc.reason}") from exc
+        raise NetatmoTemporaryApiError(f"Netatmo Netzwerkfehler: {type(exc.reason).__name__}") from exc
     except TimeoutError as exc:
         raise NetatmoTemporaryApiError("Netatmo Netzwerk-Timeout") from exc
 
@@ -166,18 +156,18 @@ def _oauth_post(form, timeout=20):
             raise NetatmoTemporaryApiError(
                 f"Netatmo OAuth vorübergehend nicht verfügbar (HTTP {exc.code})"
             ) from exc
-        raise RuntimeError(f"Netatmo OAuth HTTP-Fehler {exc.code}") from exc
+        raise NetatmoWorkflowError(f"Netatmo OAuth HTTP-Fehler {exc.code}") from exc
     except urllib.error.URLError as exc:
-        raise NetatmoTemporaryApiError(f"Netatmo OAuth Netzwerkfehler: {exc.reason}") from exc
+        raise NetatmoTemporaryApiError(f"Netatmo OAuth Netzwerkfehler: {type(exc.reason).__name__}") from exc
     except TimeoutError as exc:
         raise NetatmoTemporaryApiError("Netatmo OAuth Netzwerk-Timeout") from exc
 
     try:
         obj = json.loads(raw.decode("utf-8"))
     except Exception as exc:
-        raise RuntimeError("Netatmo OAuth lieferte kein gültiges JSON") from exc
+        raise NetatmoWorkflowError("Netatmo OAuth lieferte kein gültiges JSON") from exc
     if not isinstance(obj, dict) or not obj.get("access_token"):
-        raise RuntimeError("Netatmo OAuth-Antwort enthält keinen Access Token")
+        raise NetatmoWorkflowError("Netatmo OAuth-Antwort enthält keinen Access Token")
     return obj
 
 
@@ -207,7 +197,7 @@ def refresh_oauth(auth):
     client_secret = str(auth.get("client_secret") or "")
     refresh_token = str(auth.get("refresh_token") or "")
     if not client_id or not client_secret or not refresh_token:
-        raise RuntimeError("OAuth ist unvollständig konfiguriert")
+        raise NetatmoWorkflowError("OAuth ist unvollständig konfiguriert")
 
     response = _oauth_post(
         {
@@ -225,7 +215,7 @@ def refresh_oauth(auth):
 def ensure_oauth_access_token(force_refresh=False):
     auth = load_auth()
     if not auth.get("client_id") or not auth.get("client_secret") or not auth.get("refresh_token"):
-        raise RuntimeError("OAuth ist nicht vollständig eingerichtet")
+        raise NetatmoWorkflowError("OAuth ist nicht vollständig eingerichtet")
 
     now = int(time.time())
     access = str(auth.get("access_token") or "")
@@ -242,6 +232,8 @@ def ensure_oauth_access_token(force_refresh=False):
     try:
         auth = refresh_oauth(auth)
         return str(auth["access_token"])
+    except WorkerDeadlineError:
+        raise
     except Exception:
         if not force_refresh and access and expires_at > now + 60:
             logging.warning("OAuth-Refresh vor Ablauf fehlgeschlagen; vorhandener Access Token wird vorübergehend weiterverwendet")
@@ -277,20 +269,20 @@ def fetch_data_oauth():
                 continue
             if exc.code in (429, 500, 502, 503, 504):
                 raise NetatmoTemporaryApiError(f"Netatmo API vorübergehend nicht verfügbar (HTTP {exc.code})") from exc
-            raise RuntimeError(f"Netatmo API HTTP-Fehler {exc.code}") from exc
+            raise NetatmoWorkflowError(f"Netatmo API HTTP-Fehler {exc.code}") from exc
         except urllib.error.URLError as exc:
-            raise NetatmoTemporaryApiError(f"Netatmo API Netzwerkfehler: {exc.reason}") from exc
+            raise NetatmoTemporaryApiError(f"Netatmo API Netzwerkfehler: {type(exc.reason).__name__}") from exc
         except TimeoutError as exc:
             raise NetatmoTemporaryApiError("Netatmo API Netzwerk-Timeout") from exc
     else:
-        raise RuntimeError("Netatmo API-Abruf fehlgeschlagen")
+        raise NetatmoWorkflowError("Netatmo API-Abruf fehlgeschlagen")
 
     try:
         data = json.loads(raw.decode("utf-8"))
     except Exception as exc:
-        raise RuntimeError("Netatmo API lieferte kein gültiges JSON") from exc
+        raise NetatmoWorkflowError("Netatmo API lieferte kein gültiges JSON") from exc
     if not isinstance(data, dict) or "body" not in data or "devices" not in data.get("body", {}):
-        raise RuntimeError("Netatmo API-Antwort hat ein unerwartetes Format")
+        raise NetatmoWorkflowError("Netatmo API-Antwort hat ein unerwartetes Format")
     return data
 
 
@@ -300,18 +292,18 @@ def auth_session(username, password):
 
     if not _cookie_value(jar, "netatmocomaccess_token"):
         if not username or not password:
-            raise RuntimeError("Netatmo-Zugangsdaten fehlen")
+            raise NetatmoWorkflowError("Netatmo-Zugangsdaten fehlen")
         _request(opener, LOGIN_URL, timeout=15)
         raw = _request(opener, CSRF_URL, timeout=15)
         try:
             token = json.loads(raw.decode("utf-8"))["token"]
         except Exception as exc:
-            raise RuntimeError("Netatmo CSRF-Token konnte nicht gelesen werden") from exc
+            raise NetatmoWorkflowError("Netatmo CSRF-Token konnte nicht gelesen werden") from exc
         next_url = "https://my.netatmo.com/app/station/"
         url = POSTLOGIN_URL + "?" + urllib.parse.urlencode({"next_url": next_url})
         _request(opener, url, {"email": username, "password": password, "_token": token}, timeout=20)
         if not _cookie_value(jar, "netatmocomaccess_token"):
-            raise RuntimeError("Netatmo-Anmeldung fehlgeschlagen")
+            raise NetatmoWorkflowError("Netatmo-Anmeldung fehlgeschlagen")
         logging.info("Netatmo-Anmeldung erfolgreich")
 
     os.makedirs(data_dir(), exist_ok=True)
@@ -323,14 +315,14 @@ def fetch_data(session):
     opener, jar = session
     token = _cookie_value(jar, "netatmocomaccess_token")
     if not token:
-        raise RuntimeError("Netatmo Access-Token fehlt in der Session")
+        raise NetatmoWorkflowError("Netatmo Access-Token fehlt in der Session")
     raw = _request(opener, API_URL, {"access_token": urllib.parse.unquote(token)}, timeout=25)
     try:
         data = json.loads(raw.decode("utf-8"))
     except Exception as exc:
-        raise RuntimeError("Netatmo API lieferte kein gültiges JSON") from exc
+        raise NetatmoWorkflowError("Netatmo API lieferte kein gültiges JSON") from exc
     if not isinstance(data, dict) or "body" not in data or "devices" not in data.get("body", {}):
-        raise RuntimeError("Netatmo API-Antwort hat ein unerwartetes Format")
+        raise NetatmoWorkflowError("Netatmo API-Antwort hat ein unerwartetes Format")
     _save_cookies(jar)
     return data
 
@@ -341,33 +333,58 @@ def main(args):
     if not enabled:
         update_status(plugin_enabled=False, state="deaktiviert", last_run=int(time.time()))
         logging.info("Plugin ist deaktiviert")
-        return 0
-    if not worker_lock():
-        logging.info("Worker läuft bereits – paralleler Start wird übersprungen (Quelle=%s PID=%s)", args.source, os.getpid())
-        return 0
+        return 3
+    if not worker_lock(args.source):
+        logging.warning("Worker-Start übersprungen (Quelle=%s, Start-PID=%s; Inhaber: %s)",
+                        args.source, os.getpid(), worker_lock_diagnostic())
+        return WORKER_SKIPPED
 
-    started = time.time()
-    logging.info("Worker gestartet (Quelle=%s PID=%s)", args.source, os.getpid())
-    atomic_write_text(last_attempt_path(), str(int(started)))
-    ip = None
-    port = int(cfg.get("NETATMO", "UDPPORT"))
-    udp_enabled = cfg.get("NETATMO", "UDPENABLED") == "1"
-    heartbeat = cfg.get("NETATMO", "HEARTBEAT") == "1"
-    hb_key = cfg.get("NETATMO", "HEARTBEAT_KEY")
+    started = time.monotonic()
+    rc = 1
     try:
-        hb_failure_threshold = max(1, min(20, int(cfg.get("NETATMO", "HEARTBEAT_FAILURE_THRESHOLD", fallback="3"))))
-    except (TypeError, ValueError):
-        hb_failure_threshold = 3
-    stale_minutes = max(1, int(cfg.get("NETATMO", "STALE_MINUTES")))
-    localtime = cfg.get("NETATMO", "LOCALTIME") == "1"
+        old = load_json(status_path(), {})
+        if old.get("worker_running"):
+            logging.warning("Vorheriger Worker ohne Abschluss beendet – Sperre frei, neuer Abruf möglich")
+        logging.info("Worker gestartet (Quelle=%s PID=%s)", args.source, os.getpid())
+        update_status(worker_running=True, worker_pid=os.getpid(), worker_started_at=int(time.time()),
+                      worker_source=args.source)
+        atomic_write_text(last_attempt_path(), str(int(time.time())))
+        rc = run_worker(args, cfg, started)
+        return rc
+    finally:
+        try:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            update_status(worker_running=False, worker_finished_at=int(time.time()),
+                          duration_ms=duration_ms, worker_exit_code=rc)
+            logging.info("Worker beendet (Ergebnis=%s, Laufzeit=%.2fs)",
+                         "OK" if rc == 0 else "FEHLER", duration_ms / 1000)
+        finally:
+            unlock_worker()
+
+
+def run_worker(args, cfg, started):
+    phase = "Konfiguration"
+    heartbeat = False
+    hb_failure_threshold = 3
     discovered = {}
     sent = stale = current = devices = modules = 0
-
     try:
+        port = int(cfg.get("NETATMO", "UDPPORT"))
+        udp_enabled = cfg.get("NETATMO", "UDPENABLED") == "1"
+        heartbeat = cfg.get("NETATMO", "HEARTBEAT") == "1"
+        try:
+            hb_failure_threshold = max(1, min(20, int(cfg.get("NETATMO", "HEARTBEAT_FAILURE_THRESHOLD", fallback="3"))))
+        except (TypeError, ValueError):
+            hb_failure_threshold = 3
+        stale_minutes = max(1, int(cfg.get("NETATMO", "STALE_MINUTES")))
+        localtime = cfg.get("NETATMO", "LOCALTIME") == "1"
         ip, _msname = miniserver_ip(cfg)
         if not ip:
-            raise RuntimeError("Miniserver-IP ist leer")
+            raise NetatmoWorkflowError("Miniserver-IP ist leer")
 
+        phase = "Authentifizierung/API"
+        api_started = time.monotonic()
+        logging.info("Netatmo API-Abruf gestartet")
         if oauth_configured():
             data = fetch_data_oauth()
             auth_mode_used = "oauth"
@@ -377,7 +394,9 @@ def main(args):
             data = fetch_data(session)
             auth_mode_used = "legacy"
         api_ok = int(time.time())
-        logging.info("Netatmo API erfolgreich: Messdaten empfangen")
+        logging.info("Netatmo API erfolgreich: Messdaten empfangen (%.2fs, Auth=%s)",
+                     time.monotonic() - api_started, auth_mode_used)
+        phase = "Messdaten/UDP"
         latest_current = 0
         last_values = load_json(last_values_path(), {})
         new_values = dict(last_values)
@@ -399,7 +418,7 @@ def main(args):
             nonlocal sent, stale, current, latest_current
             key = f"{safe_key_part(home)}.{safe_key_part(module)}.{safe_key_part(sensor)}"
             received_value = normalize_value(sensor, raw, localtime)
-            logging.info("Netatmo empfangen: %s=%s (Zeitstempel=%s)", key, received_value, ts)
+            logging.debug("Netatmo empfangen: %s=%s (Zeitstempel=%s)", key, received_value, ts)
             selected = selection_for(key, discovered, selection)
             if not selected:
                 return
@@ -408,9 +427,9 @@ def main(args):
                 stale += 1
                 value = "0" if isinstance(raw, bool) else stale_replacement(sensor, cfg)
                 if value is None:
-                    logging.warning("Messwert veraltet: %s (Zeitstempel=%s) – Zeitstempel nicht ersetzt", key, ts)
+                    logging.debug("Messwert veraltet: %s (Zeitstempel=%s) – Zeitstempel nicht ersetzt", key, ts)
                     return
-                logging.warning("Messwert veraltet: %s (Zeitstempel=%s) – Ersatzwert %s", key, ts, value)
+                logging.debug("Messwert veraltet: %s (Zeitstempel=%s) – Ersatzwert %s", key, ts, value)
             else:
                 value = received_value
                 current += 1
@@ -425,7 +444,7 @@ def main(args):
                 udp.send(msg)
                 sent += 1
                 new_sent[key] = now
-                logging.info("UDP gesendet: %s", msg)
+                logging.debug("UDP gesendet: %s", msg)
             new_values[key] = value
 
         try:
@@ -465,6 +484,10 @@ def main(args):
             if udp:
                 udp.close()
 
+        if stale:
+            # Keep the normal log concise, even for installations with many modules.
+            logging.warning("Veraltete Messwerte: %d (Details im DEBUG-Log; Grenze=%d min)",
+                            stale, stale_minutes)
         atomic_write_text(last_run_path(), str(api_ok))
         update_status(
             plugin_enabled=True,
@@ -473,26 +496,27 @@ def main(args):
             last_run=api_ok,
             last_success=api_ok,
             last_current_measurement=latest_current or None,
-            last_udp=int(time.time()) if sent else None,
+            **({"last_udp": int(time.time())} if sent else {}),
             devices=devices,
             modules=modules,
             values_current=current,
             values_stale=stale,
             udp_sent=sent,
             error="",
-            duration_ms=int((time.time() - started) * 1000),
+            duration_ms=int((time.monotonic() - started) * 1000),
             stale_minutes=stale_minutes,
             auth_mode=auth_mode_used,
             oauth_configured=oauth_configured(),
             oauth_token_expires_at=(load_auth().get("expires_at") if oauth_configured() else None),
             heartbeat_failures=0,
             heartbeat_failure_threshold=hb_failure_threshold,
-            heartbeat_state=1 if heartbeat else None,
         )
         logging.info(
-            "Worker erfolgreich: Geräte=%d Module=%d aktuell=%d veraltet=%d UDP=%d",
+            "Worker erfolgreich: Geräte=%d Module=%d erkannt=%d ausgewählt=%d aktuell=%d veraltet=%d UDP=%d",
             devices,
             modules,
+            len(discovered),
+            sum(bool(v) for v in discovered.values()),
             current,
             stale,
             sent,
@@ -506,36 +530,29 @@ def main(args):
             hb_failures = min(hb_failure_threshold, max(0, int(hb_state.get("consecutive_failures", 0))) + 1)
         except (TypeError, ValueError):
             hb_failures = 1
-        hb_value = 0 if hb_failures >= hb_failure_threshold else 1
         atomic_write_json(heartbeat_state_path(), {
             "consecutive_failures": hb_failures,
             "updated_at": int(time.time()),
         })
         if heartbeat:
-            if hb_value:
-                logging.warning(
-                    "Temporärer API-Fehler %d/%d – Heartbeat bleibt 1",
-                    hb_failures, hb_failure_threshold,
-                )
-            else:
-                logging.error(
-                    "API-Fehler %d/%d – Heartbeat wird auf 0 gesetzt",
-                    hb_failures, hb_failure_threshold,
-                )
+            logging.warning("API-Fehler in Folge: %d/%d; Heartbeat wird separat vom Scheduler bewertet",
+                            hb_failures, hb_failure_threshold)
         update_status(
             plugin_enabled=True,
             state="fehler",
             api_ok=False,
             last_run=int(time.time()),
             error=str(exc),
-            duration_ms=int((time.time() - started) * 1000),
+            duration_ms=int((time.monotonic() - started) * 1000),
             heartbeat_failures=hb_failures,
             heartbeat_failure_threshold=hb_failure_threshold,
-            heartbeat_state=hb_value if heartbeat else None,
         )
         return 1
     except Exception as exc:
-        logging.error("Worker-Fehler: %s", exc, exc_info=True)
+        # Unexpected exceptions may embed config values or response data.
+        error = str(exc) if isinstance(exc, (NetatmoWorkflowError, NetatmoConfigError)) else type(exc).__name__
+        error = f"{phase}: {error}"
+        logging.error("Worker-Fehler: %s", error)
         atomic_write_json(heartbeat_state_path(), {
             "consecutive_failures": hb_failure_threshold,
             "updated_at": int(time.time()),
@@ -545,15 +562,12 @@ def main(args):
             state="fehler",
             api_ok=False,
             last_run=int(time.time()),
-            error=str(exc),
-            duration_ms=int((time.time() - started) * 1000),
+            error=error,
+            duration_ms=int((time.monotonic() - started) * 1000),
             heartbeat_failures=hb_failure_threshold,
             heartbeat_failure_threshold=hb_failure_threshold,
-            heartbeat_state=0 if heartbeat else None,
         )
         return 1
-    finally:
-        unlock_worker()
 
 
 if __name__ == "__main__":
@@ -563,5 +577,16 @@ if __name__ == "__main__":
     p.add_argument("--source", default="direct", choices=("scheduler", "manual", "direct"))
     args = p.parse_args()
     setup_logging(args.logfile, args.configfile)
-    rc = main(args)
+    # Internal deadline permits a clean status/log update; external timeout
+    # in scheduler and CGI additionally terminates an unresponsive process.
+    signal.signal(signal.SIGALRM, deadline_handler)
+    signal.signal(signal.SIGTERM, deadline_handler)
+    signal.alarm(WORKER_TIMEOUT - 10)
+    try:
+        rc = main(args)
+    except Exception as exc:
+        logging.error("Worker konnte nicht ordnungsgemäß beendet werden (%s)", type(exc).__name__)
+        rc = 1
+    finally:
+        signal.alarm(0)
     sys.exit(rc)
