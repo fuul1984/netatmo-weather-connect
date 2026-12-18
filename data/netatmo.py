@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import http.cookiejar
 import json
 import logging
 import os
@@ -11,15 +10,41 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from netatmo_lib import *
+from netatmo_lib import (
+    NetatmoConfigError, UdpSender, WORKER_SKIPPED, WORKER_TIMEOUT, add_new_selection_keys,
+    atomic_write_json, atomic_write_text, boot_id, config_path, data_dir, heartbeat_state_path, heartbeat_key, auth_path, file_mutex,
+    is_stale, last_attempt_path, last_run_path, last_udp_sent_path, last_values_path, load_auth,
+    load_json, load_selection, log_dir, log_level, make_log_handler, miniserver_ip,
+    normalize_value, read_config, safe_key_part, safe_value, save_auth, save_discovered, selection_for,
+    stale_replacement, status_path, unlock_worker, update_status, worker_lock,
+    worker_lock_diagnostic, upgrade_in_progress,
+)
 
 API_URL = "https://api.netatmo.com/api/getstationsdata"
 TOKEN_URL = "https://api.netatmo.com/oauth2/token"
-LOGIN_URL = "https://auth.netatmo.com/en-us/access/login"
-CSRF_URL = "https://auth.netatmo.com/access/csrf"
-POSTLOGIN_URL = "https://auth.netatmo.com/access/postlogin"
-USER_AGENT = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/151 Safari/537.36"
-COOKIE_FILE = "netatmo_cookies.json"
+USER_AGENT = "LoxBerry-netatmo-weather-connect"
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Neither tokens nor authenticated requests may be forwarded to a redirect target.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+def secure_open(req, timeout):
+    if req.full_url not in (API_URL, TOKEN_URL):
+        raise NetatmoWorkflowError("Nicht erlaubtes Netatmo-Ziel")
+    return urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout)
+
+
+def _read_limited(response):
+    raw = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise NetatmoWorkflowError("Netatmo-Antwort ist unerwartet groß")
+    return raw
+# Legacy web-login (account password + browser session cookie) was removed:
+# it required the Netatmo account password in plain text and yielded a
+# browser session token without a verified read_station restriction. Only OAuth is used.
+LEGACY_COOKIE_FILE = "netatmo_cookies.json"
 
 
 class NetatmoTemporaryApiError(RuntimeError):
@@ -50,89 +75,16 @@ def setup_logging(logfile, configfile=None):
     logger.addHandler(console)
 
 
-def _cookie_path():
-    return os.path.join(data_dir(), COOKIE_FILE)
-
-
-def _load_cookies():
-    jar = http.cookiejar.CookieJar()
+def remove_legacy_session():
+    """Delete a session cookie left over from the removed legacy login."""
+    path = os.path.join(data_dir(), LEGACY_COOKIE_FILE)
     try:
-        with open(_cookie_path(), "r", encoding="utf-8") as f:
-            rows = json.load(f)
-        now = int(time.time())
-        for item in rows if isinstance(rows, list) else []:
-            expires = item.get("expires")
-            if expires is not None and int(expires) <= now:
-                continue
-            jar.set_cookie(
-                http.cookiejar.Cookie(
-                    version=0,
-                    name=str(item["name"]),
-                    value=str(item["value"]),
-                    port=None,
-                    port_specified=False,
-                    domain=str(item.get("domain") or ".netatmo.com"),
-                    domain_specified=True,
-                    domain_initial_dot=str(item.get("domain") or "").startswith("."),
-                    path=str(item.get("path") or "/"),
-                    path_specified=True,
-                    secure=bool(item.get("secure", True)),
-                    expires=int(expires) if expires is not None else None,
-                    discard=expires is None,
-                    comment=None,
-                    comment_url=None,
-                    rest={},
-                    rfc2109=False,
-                )
-            )
+        os.unlink(path)
+        logging.warning("Alte Legacy-Session (Cookies) entfernt")
     except FileNotFoundError:
         pass
-    except Exception:
-        logging.warning("Gespeicherte Netatmo-Session konnte nicht geladen werden")
-    return jar
-
-
-def _save_cookies(jar):
-    rows = []
-    for c in jar:
-        rows.append(
-            {
-                "name": c.name,
-                "value": c.value,
-                "domain": c.domain,
-                "path": c.path,
-                "secure": bool(c.secure),
-                "expires": c.expires,
-            }
-        )
-    atomic_write_json(_cookie_path(), rows, 0o600)
-
-
-def _cookie_value(jar, name):
-    now = int(time.time())
-    for c in jar:
-        if c.name == name and (c.expires is None or int(c.expires) > now):
-            return c.value
-    return None
-
-
-def _request(opener, url, data=None, timeout=15):
-    body = urllib.parse.urlencode(data).encode("utf-8") if data is not None else None
-    req = urllib.request.Request(url, data=body, headers={"User-Agent": USER_AGENT})
-    try:
-        with opener.open(req, timeout=timeout) as response:
-            return response.read()
-    except urllib.error.HTTPError as exc:
-        if exc.code in (429, 500, 502, 503, 504):
-            raise NetatmoTemporaryApiError(
-                f"Netatmo vorübergehend nicht verfügbar (HTTP {exc.code})"
-            ) from exc
-        raise NetatmoWorkflowError(f"Netatmo HTTP-Fehler {exc.code} bei {urllib.parse.urlparse(url).path}") from exc
-    except urllib.error.URLError as exc:
-        raise NetatmoTemporaryApiError(f"Netatmo Netzwerkfehler: {type(exc.reason).__name__}") from exc
-    except TimeoutError as exc:
-        raise NetatmoTemporaryApiError("Netatmo Netzwerk-Timeout") from exc
-
+    except OSError:
+        logging.warning("Alte Legacy-Session konnte nicht entfernt werden")
 
 
 def _oauth_post(form, timeout=20):
@@ -148,8 +100,8 @@ def _oauth_post(form, timeout=20):
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            raw = response.read()
+        with secure_open(req, timeout=timeout) as response:
+            raw = _read_limited(response)
     except urllib.error.HTTPError as exc:
         # Never include response bodies here: they may contain sensitive OAuth details.
         if exc.code in (429, 500, 502, 503, 504):
@@ -166,8 +118,12 @@ def _oauth_post(form, timeout=20):
         obj = json.loads(raw.decode("utf-8"))
     except Exception as exc:
         raise NetatmoWorkflowError("Netatmo OAuth lieferte kein gültiges JSON") from exc
-    if not isinstance(obj, dict) or not obj.get("access_token"):
-        raise NetatmoWorkflowError("Netatmo OAuth-Antwort enthält keinen Access Token")
+    def valid_token(token):
+        return isinstance(token,str) and 0 < len(token) <= 16384 and not any(ord(ch)<33 or ord(ch)>126 for ch in token)
+    if not isinstance(obj, dict) or not valid_token(obj.get("access_token")):
+        raise NetatmoWorkflowError("Netatmo OAuth-Antwort enthält keinen gültigen Access Token")
+    if obj.get("refresh_token") is not None and not valid_token(obj.get("refresh_token")):
+        raise NetatmoWorkflowError("Netatmo OAuth-Antwort enthält keinen gültigen Refresh Token")
     return obj
 
 
@@ -213,33 +169,33 @@ def refresh_oauth(auth):
 
 
 def ensure_oauth_access_token(force_refresh=False):
-    auth = load_auth()
-    if not auth.get("client_id") or not auth.get("client_secret") or not auth.get("refresh_token"):
-        raise NetatmoWorkflowError("OAuth ist nicht vollständig eingerichtet")
+    with file_mutex(auth_path() + ".flock"):
+        auth = load_auth()
+        if not auth.get("client_id") or not auth.get("client_secret") or not auth.get("refresh_token"):
+            raise NetatmoWorkflowError("OAuth ist nicht vollständig eingerichtet")
 
-    now = int(time.time())
-    access = str(auth.get("access_token") or "")
-    try:
-        expires_at = int(auth.get("expires_at") or 0)
-    except Exception:
-        expires_at = 0
+        now = int(time.time())
+        access = str(auth.get("access_token") or "")
+        try:
+            expires_at = int(auth.get("expires_at") or 0)
+        except Exception:
+            expires_at = 0
 
-    # Refresh five minutes early. If a proactive refresh fails because of a temporary
-    # network problem and the current token is still usable for >60s, use it once.
-    if not force_refresh and access and expires_at > now + 300:
-        return access
-
-    try:
-        auth = refresh_oauth(auth)
-        return str(auth["access_token"])
-    except WorkerDeadlineError:
-        raise
-    except Exception:
-        if not force_refresh and access and expires_at > now + 60:
-            logging.warning("OAuth-Refresh vor Ablauf fehlgeschlagen; vorhandener Access Token wird vorübergehend weiterverwendet")
+        # Refresh five minutes early. If a proactive refresh fails because of a temporary
+        # network problem and the current token is still usable for >60s, use it once.
+        if not force_refresh and access and expires_at > now + 300:
             return access
-        raise
 
+        try:
+            auth = refresh_oauth(auth)
+            return str(auth["access_token"])
+        except WorkerDeadlineError:
+            raise
+        except Exception:
+            if not force_refresh and access and expires_at > now + 60:
+                logging.warning("OAuth-Refresh vor Ablauf fehlgeschlagen; vorhandener Access Token wird vorübergehend weiterverwendet")
+                return access
+            raise
 
 def oauth_configured():
     auth = load_auth()
@@ -259,8 +215,8 @@ def fetch_data_oauth():
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=25) as response:
-                raw = response.read()
+            with secure_open(req, timeout=25) as response:
+                raw = _read_limited(response)
             break
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and attempt == 1:
@@ -281,53 +237,14 @@ def fetch_data_oauth():
         data = json.loads(raw.decode("utf-8"))
     except Exception as exc:
         raise NetatmoWorkflowError("Netatmo API lieferte kein gültiges JSON") from exc
-    if not isinstance(data, dict) or "body" not in data or "devices" not in data.get("body", {}):
+    if not isinstance(data, dict) or not isinstance(data.get("body"), dict) or not isinstance(data["body"].get("devices"), list):
         raise NetatmoWorkflowError("Netatmo API-Antwort hat ein unerwartetes Format")
-    return data
-
-
-def auth_session(username, password):
-    jar = _load_cookies()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-
-    if not _cookie_value(jar, "netatmocomaccess_token"):
-        if not username or not password:
-            raise NetatmoWorkflowError("Netatmo-Zugangsdaten fehlen")
-        _request(opener, LOGIN_URL, timeout=15)
-        raw = _request(opener, CSRF_URL, timeout=15)
-        try:
-            token = json.loads(raw.decode("utf-8"))["token"]
-        except Exception as exc:
-            raise NetatmoWorkflowError("Netatmo CSRF-Token konnte nicht gelesen werden") from exc
-        next_url = "https://my.netatmo.com/app/station/"
-        url = POSTLOGIN_URL + "?" + urllib.parse.urlencode({"next_url": next_url})
-        _request(opener, url, {"email": username, "password": password, "_token": token}, timeout=20)
-        if not _cookie_value(jar, "netatmocomaccess_token"):
-            raise NetatmoWorkflowError("Netatmo-Anmeldung fehlgeschlagen")
-        logging.info("Netatmo-Anmeldung erfolgreich")
-
-    os.makedirs(data_dir(), exist_ok=True)
-    _save_cookies(jar)
-    return opener, jar
-
-
-def fetch_data(session):
-    opener, jar = session
-    token = _cookie_value(jar, "netatmocomaccess_token")
-    if not token:
-        raise NetatmoWorkflowError("Netatmo Access-Token fehlt in der Session")
-    raw = _request(opener, API_URL, {"access_token": urllib.parse.unquote(token)}, timeout=25)
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        raise NetatmoWorkflowError("Netatmo API lieferte kein gültiges JSON") from exc
-    if not isinstance(data, dict) or "body" not in data or "devices" not in data.get("body", {}):
-        raise NetatmoWorkflowError("Netatmo API-Antwort hat ein unerwartetes Format")
-    _save_cookies(jar)
     return data
 
 
 def main(args):
+    if upgrade_in_progress():
+        return WORKER_SKIPPED
     cfg = read_config(args.configfile)
     enabled = cfg.get("NETATMO", "ENABLED") == "1"
     if not enabled:
@@ -367,9 +284,10 @@ def run_worker(args, cfg, started):
     heartbeat = False
     hb_failure_threshold = 3
     discovered = {}
-    sent = stale = current = devices = modules = 0
+    sent = stale = current = devices = modules = skipped = 0
     try:
         port = int(cfg.get("NETATMO", "UDPPORT"))
+        hb_key = heartbeat_key(cfg)
         udp_enabled = cfg.get("NETATMO", "UDPENABLED") == "1"
         heartbeat = cfg.get("NETATMO", "HEARTBEAT") == "1"
         try:
@@ -384,15 +302,14 @@ def run_worker(args, cfg, started):
 
         phase = "Authentifizierung/API"
         api_started = time.monotonic()
+        remove_legacy_session()
+        if not oauth_configured():
+            raise NetatmoWorkflowError(
+                "OAuth nicht eingerichtet – bitte Client ID, Client Secret und Refresh Token "
+                "in den Einstellungen eintragen (Scope read_station)")
         logging.info("Netatmo API-Abruf gestartet")
-        if oauth_configured():
-            data = fetch_data_oauth()
-            auth_mode_used = "oauth"
-        else:
-            logging.warning("OAuth noch nicht vollständig eingerichtet – temporärer Legacy-Login wird verwendet")
-            session = auth_session(cfg.get("NETATMO", "USERNAME"), cfg.get("NETATMO", "PASSWORD"))
-            data = fetch_data(session)
-            auth_mode_used = "legacy"
+        data = fetch_data_oauth()
+        auth_mode_used = "oauth"
         api_ok = int(time.time())
         logging.info("Netatmo API erfolgreich: Messdaten empfangen (%.2fs, Auth=%s)",
                      time.monotonic() - api_started, auth_mode_used)
@@ -412,24 +329,53 @@ def run_worker(args, cfg, started):
             resend_seconds = 600
         send_mode = cfg.get("NETATMO", "SEND_MODE", fallback="all")
         selection = load_selection()
+        if not isinstance(selection, dict):
+            selection = {}
+        initial_selection = set(selection)
+        valid_measurements = 0
         udp = UdpSender(ip, port) if udp_enabled else None
 
         def emit(home, module, sensor, raw, ts):
-            nonlocal sent, stale, current, latest_current
+            nonlocal skipped
+            # One malformed value must not discard the whole run (and drop the heartbeat).
+            try:
+                _emit(home, module, sensor, raw, ts)
+            except (TypeError, ValueError, OverflowError):
+                skipped += 1
+                logging.debug("Ungültiger Messwert oder UDP-Name übersprungen (keine Rohdaten im Log)")
+
+        def _emit(home, module, sensor, raw, ts):
+            nonlocal sent, stale, current, latest_current, valid_measurements, skipped
             key = f"{safe_key_part(home)}.{safe_key_part(module)}.{safe_key_part(sensor)}"
-            received_value = normalize_value(sensor, raw, localtime)
-            logging.debug("Netatmo empfangen: %s=%s (Zeitstempel=%s)", key, received_value, ts)
+            safe_key_part(key)
+            if key.endswith(hb_key) or key.endswith("Netatmo.UDPTest") or key.endswith("Netatmo.Heartbeat"):
+                raise ValueError("Reservierter UDP-Name")
+            old = is_stale(ts, stale_minutes)
+            try:
+                received_value = safe_value(normalize_value(sensor, raw, localtime))
+            except (TypeError, ValueError, OverflowError):
+                # Unsafe values are never forwarded. If a previously known
+                # value is already stale, its configured *numeric* substitute
+                # may still be sent, rather than leaving an old value in Loxone.
+                # Unknown invalid fields must not create new UDP inputs.
+                if not old or (key not in initial_selection and key not in last_values):
+                    raise
+                received_value = None
+                skipped += 1
+                logging.debug("Ungültiger Rohwert eines bekannten veralteten Messwerts; Ersatzwert wird geprüft")
+            else:
+                valid_measurements += 1
+                logging.debug("Netatmo empfangen: %s=%s", key, received_value)
             selected = selection_for(key, discovered, selection)
             if not selected:
                 return
-            old = is_stale(ts, stale_minutes)
             if old:
                 stale += 1
                 value = "0" if isinstance(raw, bool) else stale_replacement(sensor, cfg)
                 if value is None:
-                    logging.debug("Messwert veraltet: %s (Zeitstempel=%s) – Zeitstempel nicht ersetzt", key, ts)
+                    logging.debug("Messwert veraltet: %s – Zeitstempel nicht ersetzt", key)
                     return
-                logging.debug("Messwert veraltet: %s (Zeitstempel=%s) – Ersatzwert %s", key, ts, value)
+                logging.debug("Messwert veraltet: %s – Ersatzwert %s", key, value)
             else:
                 value = received_value
                 current += 1
@@ -437,6 +383,7 @@ def run_worker(args, cfg, started):
                     latest_current = max(latest_current, int(ts))
                 except Exception:
                     pass
+            value = safe_value(value)
             msg = f"{key}={value}"
             now = int(time.time())
             due_again = now - int(last_sent.get(key, 0) or 0) >= resend_seconds
@@ -449,32 +396,52 @@ def run_worker(args, cfg, started):
 
         try:
             for device in data["body"]["devices"]:
+                if not isinstance(device, dict):
+                    skipped += 1
+                    continue
                 devices += 1
                 home = device.get("home_name", "Netatmo")
                 module = device.get("module_name", "Station")
                 ddata = device.get("dashboard_data") or {}
+                if not isinstance(ddata, dict):
+                    skipped += 1
+                    ddata = {}
                 dts = ddata.get("time_utc") or device.get("last_status_store")
                 if "wifi_status" in device:
                     emit(home, module, "wifi_status", device["wifi_status"], dts)
                 if "reachable" in device:
-                    emit(home, module, "reachable", bool(device["reachable"]), dts)
+                    emit(home, module, "reachable", device["reachable"], dts)
                 for sensor, raw in ddata.items():
                     emit(home, module, sensor, raw, dts)
-                for mod in device.get("modules", []):
+                device_modules = device.get("modules") or []
+                if not isinstance(device_modules, list):
+                    skipped += 1
+                    continue
+                for mod in device_modules:
+                    if not isinstance(mod, dict):
+                        skipped += 1
+                        continue
                     modules += 1
                     mname = mod.get("module_name", "Module")
                     mdata = mod.get("dashboard_data") or {}
+                    if not isinstance(mdata, dict):
+                        skipped += 1
+                        mdata = {}
                     mts = mdata.get("time_utc") or mod.get("last_status_store")
                     if "battery_percent" in mod:
                         emit(home, mname, "battery_percent", mod["battery_percent"], mts)
                     if "rf_status" in mod:
                         emit(home, mname, "rf_status", mod["rf_status"], mts)
                     if "reachable" in mod:
-                        emit(home, mname, "reachable", bool(mod["reachable"]), mts)
+                        emit(home, mname, "reachable", mod["reachable"], mts)
                     for sensor, raw in mdata.items():
                         emit(home, mname, sensor, raw, mts)
 
-            save_selection(selection)
+            if skipped and not valid_measurements:
+                raise NetatmoWorkflowError("Keine gültigen Messwerte in der Netatmo-Antwort")
+            # Only add new keys; never write back the snapshot read at start
+            # (the user may have saved a different selection meanwhile).
+            add_new_selection_keys(k for k in discovered if k not in initial_selection)
             save_discovered(discovered)
             atomic_write_json(last_values_path(), new_values)
             if udp:
@@ -484,6 +451,8 @@ def run_worker(args, cfg, started):
             if udp:
                 udp.close()
 
+        if skipped:
+            logging.warning("Übersprungene fehlerhafte Messwerte: %d", skipped)
         if stale:
             # Keep the normal log concise, even for installations with many modules.
             logging.warning("Veraltete Messwerte: %d (Details im DEBUG-Log; Grenze=%d min)",
@@ -501,6 +470,7 @@ def run_worker(args, cfg, started):
             modules=modules,
             values_current=current,
             values_stale=stale,
+            values_skipped=skipped,
             udp_sent=sent,
             error="",
             duration_ms=int((time.monotonic() - started) * 1000),
@@ -571,6 +541,8 @@ def run_worker(args, cfg, started):
 
 
 if __name__ == "__main__":
+    if upgrade_in_progress():
+        sys.exit(WORKER_SKIPPED)
     p = argparse.ArgumentParser()
     p.add_argument("--configfile", default=config_path())
     p.add_argument("--logfile", default=os.path.join(log_dir(), "netatmo-weather-connect.log"))

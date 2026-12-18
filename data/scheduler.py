@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
-import os, subprocess, sys, time, logging
-from netatmo_lib import *
+import logging
+import os
+import subprocess
+import sys
+import time
+
+from netatmo_lib import (
+    WORKER_TIMEOUT, atomic_write_json, atomic_write_text, config_path, data_dir,
+    heartbeat_state_path, last_attempt_path, load_json, log_dir, miniserver_ip,
+    plugin_log_event, read_config, heartbeat_key, scheduler_lock, send_udp, status_path, unlock_scheduler,
+    unlock_worker, update_status, worker_lock, upgrade_in_progress,
+)
 
 
 def send_heartbeat(cfg, interval):
@@ -24,7 +34,7 @@ def send_heartbeat(cfg, interval):
     else:
         reason = "API-Abruf innerhalb der Gültigkeit"
     target, _ = miniserver_ip(cfg)
-    key = cfg.get("NETATMO", "HEARTBEAT_KEY", fallback="Netatmo.Heartbeat")
+    key = heartbeat_key(cfg)
     if not target:
         raise RuntimeError("Miniserver-IP für Heartbeat fehlt")
     send_udp(f"{key}={value}", target, int(cfg.get("NETATMO", "UDPPORT")))
@@ -65,6 +75,8 @@ def recover_abandoned_worker(cfg):
 
 
 def main():
+    if upgrade_in_progress():
+        return 0
     cfg = read_config()
     if not scheduler_lock():
         plugin_log_event(cfg, logging.WARNING, "Scheduler läuft bereits – Start übersprungen")

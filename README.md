@@ -2,7 +2,7 @@
 
 Netatmo Weather Connect integriert Netatmo-Wetterstationen und deren Module in Loxone. Messwerte werden über die Netatmo-API abgerufen und ausgewählte Werte per UDP an einen in LoxBerry konfigurierten Miniserver übertragen.
 
-**Version dieses Quellstands:** 1.1.0  
+**Aktuelle Version:** 1.2.0  
 **Mindestversion:** LoxBerry 4.0.0  
 **Maintainer:** Peter Steiner
 
@@ -66,17 +66,25 @@ Netatmo.Heartbeat=0
 
 Kurze temporäre API-Aussetzer können über **Heartbeat – Fehler bis Störung** entprellt werden. Standard ist 3; empfohlen wird nicht unter 3. Ein erfolgreicher API-Lauf setzt den Fehlerzähler sofort zurück. Der Heartbeat wird jede Minute unabhängig vom Netatmo-API-Abruf gesendet und fällt auch bei zu lange ausbleibenden erfolgreichen API-Läufen auf `0`.
 
-Die Aktualität der Messwerte wird unabhängig davon anhand der Netatmo-Zeitstempel bewertet. Ist ein ausgewählter Wert älter als die konfigurierte Grenze, wird ein je Messwerttyp konfigurierbarer numerischer Ersatzwert gesendet. Dadurch bedeutet ein erreichbarer API-Dienst nicht automatisch, dass alte Messwerte als aktuell gelten.
+Die Aktualität der Messwerte wird unabhängig davon anhand der Netatmo-Zeitstempel bewertet. Ist ein ausgewählter Wert älter als die konfigurierte Grenze, wird ein je Messwerttyp konfigurierbarer numerischer Ersatzwert gesendet. Bei bereits bekannten veralteten Werten bleibt diese Logik auch dann wirksam, wenn der neue Rohwert ungültig ist; Zeitstempel werden nicht künstlich ersetzt. Ungültige aktuelle bzw. neue unbekannte Werte werden nicht als Messwerte weitergegeben. Dadurch bedeutet ein erreichbarer API-Dienst nicht automatisch, dass alte Messwerte als aktuell gelten.
 
 ## OAuth und Sicherheit
 
-Für den dauerhaften Betrieb wird eine Netatmo Developer App mit dem benötigten `read_station`-Zugriff verwendet. Access Token und Refresh Token werden sicher außerhalb des Webroots gespeichert. Access Tokens werden automatisch erneuert; ein von Netatmo rotierter Refresh Token wird ebenfalls gespeichert.
+**Wichtiger Update-Hinweis: Ab Version 1.2.0 wird ausschliesslich OAuth unterstützt.** Wer noch den Legacy-Login verwendet, muss vor dem Upgrade OAuth mit Client ID, Client Secret und Refresh Token in Version 1.1.0 einrichten und den Abruf testen. Bei bereits funktionierendem OAuth ist keine Neueinrichtung nötig. Ohne vollständiges OAuth ist nach dem Upgrade kein Abruf möglich. In der Netatmo Developer App ausschliesslich den benötigten Scope `read_station` wählen. Kontopasswort und Web-Session-Cookies werden nicht mehr verwendet und bei der Migration aus den Plugin-Dateien entfernt; externe Backups bleiben unverändert. Bereits erzeugte Legacy-Sessions bei Netatmo beenden/widerrufen, falls möglich. Access Token und Refresh Token werden sicher außerhalb des Webroots gespeichert. Access Tokens werden automatisch erneuert; ein von Netatmo rotierter Refresh Token wird ebenfalls gespeichert.
 
-Tokens, Passwörter und Client Secrets werden nicht in das Plugin-Log geschrieben und in der Oberfläche nicht offen dargestellt. Die Netatmo-API wird ausschließlich über HTTPS mit TLS-Zertifikatsprüfung angesprochen.
+Tokens und Client Secrets werden in einer lokalen Datei mit Rechten 0600 gespeichert, nicht verschlüsselt; sie werden nicht im Log oder als Feldwerte in der UI offengelegt. Die API wird nur über HTTPS mit TLS-Zertifikatsprüfung und ohne Redirects angesprochen. Antwortlimit 5 MiB.
+
+**Loxone:** Senderadresse am virtuellen UDP-Eingang auf die LoxBerry-IP begrenzen; UDP bietet keine kryptografische Authentifizierung, auch bei IP-Filterung bleiben lokale Spoofing-Risiken. Bestehende gültige UDP-Namen inklusive Umlauten bleiben erhalten. Ungültige Namen und nicht numerische Werte werden nicht gesendet. Stationsnamen können Adressen enthalten; vor dem Teilen von Logs und Screenshots anonymisieren.
+
+**Repository:** Für reguläre Releases 2FA, Schutz des Release-Branches und verifizierte/signierte Tags empfohlen. GitHub-Tag-Archive werden durch das Plugin nicht selbst kryptografisch geprüft. Die Repository-Einstellungen werden durch das Plugin nicht verändert.
+
+Review und ursprünglicher Patch: [GitHub Issue #2 – DiabloVmax1200](https://github.com/fuul1984/netatmo-weather-connect/issues/2).
 
 ## Installation
 
-Das Plugin kann als ZIP über die LoxBerry Plugin-Verwaltung installiert werden. Ab Version 0.9.0 ist AutoUpdate aktiviert.
+Installation über die LoxBerry-Pluginverwaltung mit dem Source-code-ZIP der stabilen GitHub-Version. AutoUpdate ist in Version 1.2.0 aktiviert.
+
+Während eines Upgrades keine Einstellungen im alten Plugin ändern. Die Upgrade-Skripte warten auf aktive Worker, sichern die letzten OAuth-Daten und halten die Sperren zeitlich begrenzt bis zum Abschluss der Migration. Ein neuerer vorhandener Refresh Token wird nicht durch einen älteren Sicherungsstand ersetzt. Bei einem abgebrochenen Upgrade läuft die Sperre nach spätestens zehn Minuten ab. Bei einem Wechsel von Versionen vor 1.1.0 das Plugin zunächst deaktivieren, laufende Abrufe abwarten und nach dem Upgrade wieder aktivieren.
 
 Repository: https://github.com/fuul1984/netatmo-weather-connect
 
@@ -99,10 +107,10 @@ Neue Konfigurationswerte werden mit Defaults ergänzt, ohne bestehende Werte zu 
 `release.cfg` und `prerelease.cfg` liegen im `main`-Branch. Das eigentliche Installationsarchiv wird nicht durch eine GitHub Action gebaut. `ARCHIVEURL` verweist direkt auf das automatisch von GitHub bereitgestellte ZIP eines Git-Tags, zum Beispiel:
 
 ```text
-https://github.com/fuul1984/netatmo-weather-connect/archive/refs/tags/v1.1.0.zip
+https://github.com/fuul1984/netatmo-weather-connect/archive/refs/tags/v1.2.0.zip
 ```
 
-Der Tag muss auf den fertigen Release-Commit zeigen. Die Release-Seite und das Tag-Archiv werden vor der Aktivierung der neuen AutoUpdate-Metadaten auf main geprüft.
+Der Tag muss auf den fertigen Release-Commit zeigen. Beide Update-Kanäle zeigen bei diesem stabilen Release auf v1.2.0. Die Release-Seite und das Tag-Archiv werden vor der Aktivierung der neuen AutoUpdate-Metadaten auf main geprüft.
 
 ## Herkunft und Lizenz
 

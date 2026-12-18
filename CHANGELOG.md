@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.2.0 – Security, OAuth und Update-Stabilität (2026-12-18)
+
+Sicherheitsrelease auf Basis des praxiserprobten internen Teststands 1.1.2.
+Vielen Dank an DiabloVmax1200 für den ausführlichen Security- und Code-Review in GitHub Issue #2.
+
+### Wichtige Änderung
+- Der Legacy-Login mit Netatmo-Kontopasswort und Web-Session wurde entfernt. Von nun an wird ausschliesslich OAuth unterstützt. Vor einem Update von einer Legacy-only-Installation OAuth einrichten und prüfen; bestehende OAuth-Installationen müssen nicht neu angemeldet werden.
+- Historische Kontozugangsdaten und Web-Session-Dateien werden bei der Migration aus dem Plugin entfernt. Externe Backups bleiben unverändert.
+
+### Sicherheit und Robustheit
+- UDP-Schlüssel und -Werte streng validiert: ausschliesslich endliche numerische Werte, Boolean als 1/0, ungültige oder kollisionsgefährdete Schlüssel werden verworfen. Gültige veröffentlichte Namen, auch mit Umlauten, bleiben unverändert.
+- Fehlerhafte einzelne Messwerte werden isoliert; bei bekannten veralteten Werten bleibt der konfigurierbare numerische Ersatzwert auch bei ungültigem Rohwert wirksam. Zeitstempel werden nicht künstlich ersetzt.
+- Gemeinsame Dateisperre für Worker und UDP-Auswahl in der UI. Neue Werte werden ergänzt, bestehende Auswahlen nicht überschrieben.
+- Private temporäre Dateien (0600), atomare Speicherung, kein Speichern der Konfiguration bei einem Fehler beim Speichern der OAuth-Daten. Schreibende CGI-Aktionen nur per POST mit CSRF-Prüfung.
+- OAuth-Speicherung und Refresh verwenden eine gemeinsame Sperre. Die Upgrade-Skripte warten auf aktive Worker, schützen die Datensicherung und übernehmen keinen älteren Refresh Token anstelle eines neueren vorhandenen Tokens. Die zeitlich begrenzte Upgrade-Sperre wird nach Abschluss entfernt bzw. läuft bei einem Abbruch nach spätestens zehn Minuten ab.
+- Netatmo-Anfragen nur über HTTPS mit Zertifikatsprüfung, ohne Weiterleitungen, mit begrenztem Antwortumfang (5 MiB).
+- Absolute LoxBerry-Pfade ohne Rückfall auf das aktuelle Arbeitsverzeichnis; Heartbeat-Key und Konfigurationsverarbeitung abgesichert.
+- Hinweise zur Begrenzung des UDP-Eingangs auf die LoxBerry-IP sowie zum Anonymisieren privater Stations-/Modulnamen in Logs.
+
+### Kompatibilität und Veröffentlichung
+- LoxBerry 4.0.0 oder neuer. Bestehende gültige UDP-Namen, OAuth-Daten, Miniserver, Auswahl, Intervalle, Heartbeat- und Ersatzwert-Einstellungen bleiben erhalten.
+- AutoUpdate aktiviert; Stable- und Prerelease-Metadaten zeigen auf v1.2.0. Veröffentlichung aus dem fertigen Git-Tag.
+- Praxistest des Teststands 1.1.2 am 18.12.2026: reguläre und manuelle Abrufe, automatische Erholung nach vorübergehenden HTTP-503-Fehlern und automatische OAuth-Token-Erneuerung erfolgreich.
+- Programmcode des freigegebenen Teststands unverändert; nur Versions-/Release-Metadaten und Dokumentation angepasst.
+
 ## 1.1.0 – Worker-Stabilität und Logging
 
 - Worker- und Scheduler-Sperren werden per Linux flock verwaltet. PID-Dateien aus 1.0.2 blockieren nur während eines tatsächlich noch laufenden alten Skripts; verwaiste oder wiederverwendete PIDs blockieren keine neuen Abrufe.

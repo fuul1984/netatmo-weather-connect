@@ -10,6 +10,10 @@ use JSON::PP;
 use Encode qw(encode_utf8);
 use IO::Socket::INET;
 use POSIX qw(strftime);
+use Fcntl qw(O_RDWR O_CREAT O_NOFOLLOW :flock);
+use File::Temp qw(tempfile);
+use File::Basename qw(dirname);
+umask 0077;
 
 my $home=File::HomeDir->my_home;
 our $psubfolder='REPLACEBYSUBFOLDER';
@@ -24,11 +28,50 @@ my $cfgfile="$home/config/plugins/$psubfolder/netatmo.cfg";
 my $datafolder="$home/data/plugins/$psubfolder";
 my $logfolder="$home/log/plugins/$psubfolder";
 my $pluginfile="$home/system/plugins/$psubfolder/plugin.cfg";
+# Do not write settings or launch a worker while files are being migrated.
+my @upgrade_stat=stat("$home/data/plugins/.$psubfolder.upgrade");
+if (@upgrade_stat && time-$upgrade_stat[9]>=-60 && time-$upgrade_stat[9]<600) {
+  print header(-type=>'text/plain',-charset=>'UTF-8',-status=>'503 Service Unavailable');
+  print "Plugin-Update laeuft. Bitte danach die Seite neu laden.\n";
+  exit 0;
+}
 my $page=param('page') || 'status';
+my $is_post=($ENV{REQUEST_METHOD}||'GET') eq 'POST';
 my $msg=''; my $err='';
 
-sub read_json { my($f,$def)=@_; return $def unless -e $f; local $/; open my $h,'<',$f or return $def; my $t=<$h>; close $h; return eval{decode_json($t)} || $def; }
-sub write_json { my($f,$obj)=@_; my $tmp="$f.tmp.$$"; open my $h,'>',$tmp or die $!; print $h JSON::PP->new->utf8->pretty->canonical->encode($obj); close $h; chmod 0600,$tmp; rename $tmp,$f or die $!; }
+sub read_json { my($f,$def)=@_; return $def unless -e $f; local $/; open my $h,'<',$f or return $def; my $t=<$h>; close $h; my $v=eval{decode_json($t)}; return ref($v) eq 'HASH' ? $v : $def; }
+# Secrets (auth.json) pass through here: create the temp file with 0600 from the start.
+sub lock_file {
+  my($f)=@_;
+  sysopen(my $h,$f,O_RDWR|O_CREAT|O_NOFOLLOW,0600) or die "Sperre konnte nicht geöffnet werden";
+  flock($h,LOCK_EX) or die "Sperre fehlgeschlagen";
+  return $h;
+}
+sub write_text {
+  my($f,$text)=@_; my($h,$tmp)=tempfile('.nw-XXXXXX',DIR=>dirname($f),UNLINK=>0);
+  my $ok=eval {
+    binmode($h,':raw') or die "Dateimodus";
+    print {$h} $text or die "Schreibfehler";
+    close($h) or die "Schreibfehler";
+    rename($tmp,$f) or die "Datei konnte nicht ersetzt werden";
+    1;
+  };
+  if (!$ok) { close($h); unlink($tmp); die "Datei konnte nicht sicher gespeichert werden"; }
+}
+sub write_json {
+  my($f,$obj)=@_; write_text($f,JSON::PP->new->utf8->pretty->canonical->encode($obj));
+}
+sub save_config {
+  my($conf,$f)=@_; my($h,$tmp)=tempfile('.nw-cfg-XXXXXX',DIR=>dirname($f),UNLINK=>0);
+  close($h) or die "Konfiguration konnte nicht vorbereitet werden";
+  my $ok=eval {
+    $conf->write($tmp) or die "Konfiguration konnte nicht geschrieben werden";
+    chmod(0600,$tmp)==1 or die "Dateirechte";
+    rename($tmp,$f) or die "Konfiguration konnte nicht ersetzt werden";
+    1;
+  };
+  if (!$ok) { unlink($tmp); die "Konfiguration konnte nicht sicher gespeichert werden"; }
+}
 sub esc { return encode_entities(defined $_[0] ? $_[0] : ''); }
 # CGI form identifiers use ASCII only; JSON keys and UDP names stay unchanged.
 sub udp_form_field { my ($key)=@_; return 'u_'.unpack('H*', encode_utf8($key)); }
@@ -36,23 +79,23 @@ sub fmt_time { my($v)=@_; return '—' unless $v && $v =~ /^\d+$/; return strfti
 sub fmt_age { my($v)=@_; return '—' unless $v; my $d=time-$v; return int($d).' s' if $d<60; return int($d/60).' min' if $d<3600; return sprintf('%.1f h',$d/3600); }
 
 sub authfile { return "$datafolder/auth.json"; }
-sub read_auth { return read_json(authfile(),{}); }
+sub read_auth { my $a=read_json(authfile(),{}); return ref($a) eq "HASH" ? $a : {}; }
 sub oauth_ready {
   my $a=read_auth();
   return ($a->{client_id} && $a->{client_secret} && $a->{refresh_token}) ? 1 : 0;
 }
 sub csrf_token {
-  my $f="$datafolder/csrf_token";
+  my $f="$datafolder/csrf_token"; my $lk=lock_file("$f.flock");
   if (-e $f && open(my $h,'<',$f)) {
-    my $t=<$h>; close $h; $t =~ s/[\r\n]+$//;
-    return $t if $t =~ /^[a-f0-9]{64}$/;
+    my $t=<$h>; close $h; $t =~ s/[\r\n]+$// if defined $t;
+    if (defined($t) && $t =~ /\A[a-f0-9]{64}\z/) { close $lk; return $t; }
   }
   open(my $r,'<:raw','/dev/urandom') or die "CSRF-Zufall konnte nicht gelesen werden";
   read($r,my $bytes,32)==32 or die "CSRF-Zufall unvollständig";
   close $r;
   my $t=unpack('H*',$bytes);
-  open(my $h,'>',$f) or die "CSRF-Datei konnte nicht geschrieben werden";
-  print $h $t; close $h; chmod 0600,$f;
+  write_text($f,$t);
+  close $lk;
   return $t;
 }
 sub csrf_ok {
@@ -73,6 +116,7 @@ sub valid_secret_input {
 
 sub save_auth_fields {
   my (%new)=@_;
+  my $lk=lock_file(authfile().".flock");
   my $a=read_auth();
   for my $k (qw(client_id client_secret access_token refresh_token)) {
     $a->{$k}=$new{$k} if defined($new{$k}) && length($new{$k});
@@ -82,15 +126,19 @@ sub save_auth_fields {
   $a->{expires_at}=time+9000 if defined($new{access_token}) && length($new{access_token});
   $a->{updated_at}=time;
   write_json(authfile(),$a);
-  chmod 0600,authfile();
+  close $lk;
 }
 
 
-my $conf=Config::Simple->new($cfgfile) or die "Config fehlt: $cfgfile";
+my $conf_lock;
+if ($is_post && (($page eq 'settings' && param('save')) || ($page eq 'udp' && param('save_replacements')))) {
+  $conf_lock=lock_file("$cfgfile.flock");
+}
+my $conf=Config::Simple->new($cfgfile) or die "Config fehlt";
 sub cv { my($k,$def)=@_; my $v=$conf->param("NETATMO.$k"); return defined($v)?$v:$def; }
 
-# Save settings. Empty password preserves the existing password.
-if (($page eq 'settings') && param('save')) {
+# Save settings. Netatmo account credentials are no longer accepted (OAuth only).
+if ($is_post && ($page eq 'settings') && param('save')) {
   if (!csrf_ok()) { $err='Sicherheitsprüfung fehlgeschlagen. Seite neu laden und erneut versuchen.'; }
   else {
   my $enabled=(param('enabled')||'0') eq '1' ? '1':'0';
@@ -98,7 +146,7 @@ if (($page eq 'settings') && param('save')) {
   my $hb=(param('heartbeat')||'0') eq '1' ? '1':'0';
   my $local=(param('localtime')||'0') eq '1' ? '1':'0';
   my $ms=param('miniserver')||''; my $port=param('udpport')||''; my $interval=param('interval')||''; my $stale=param('stale')||''; my $hb_failures=param('heartbeat_failure_threshold')||'';
-  my $mode=param('send_mode')||'all'; my $loglevel=param('log_level')||cv('LOG_LEVEL','INFO'); my $user=param('username')||''; my $pass=param('password')||'';
+  my $mode=param('send_mode')||'all'; my $loglevel=param('log_level')||cv('LOG_LEVEL','INFO');
   my $client_id=param('client_id')||''; my $client_secret=param('client_secret')||'';
   my $access_token=param('access_token')||''; my $refresh_token=param('refresh_token')||'';
   if (!valid_secret_input($client_id) || !valid_secret_input($client_secret) || !valid_secret_input($access_token) || !valid_secret_input($refresh_token)) { $err='Ungültige OAuth-Eingabe.'; }
@@ -107,30 +155,34 @@ if (($page eq 'settings') && param('save')) {
     $conf->param('NETATMO.ENABLED',$enabled); $conf->param('NETATMO.UDPENABLED',$udp); $conf->param('NETATMO.HEARTBEAT',$hb);
     $conf->param('NETATMO.LOCALTIME',$local); $conf->param('NETATMO.MINISERVER',$ms); $conf->param('NETATMO.UDPPORT',$port);
     $conf->param('NETATMO.INTERVAL',$interval); $conf->param('NETATMO.STALE_MINUTES',$stale); $conf->param('NETATMO.HEARTBEAT_FAILURE_THRESHOLD',$hb_failures); $conf->param('NETATMO.SEND_MODE',$mode); $conf->param('NETATMO.LOG_LEVEL',$loglevel);
-    $conf->param('NETATMO.USERNAME',$user);
-    $conf->param('NETATMO.PASSWORD',$pass) if length($pass);
+    # Purge credentials left over from the removed legacy login.
+    $conf->delete('NETATMO.USERNAME'); $conf->delete('NETATMO.PASSWORD');
+    $conf->param('NETATMO.AUTH_MODE','oauth');
     $conf->param('NETATMO.HEARTBEAT_KEY','Netatmo.Heartbeat') unless cv('HEARTBEAT_KEY','');
     if (length($client_id) || length($client_secret) || length($access_token) || length($refresh_token)) {
       eval { save_auth_fields(client_id=>$client_id,client_secret=>$client_secret,access_token=>$access_token,refresh_token=>$refresh_token); };
       $err='OAuth-Daten konnten nicht sicher gespeichert werden.' if $@;
     }
-    # Once OAuth is complete, the Netatmo account password is no longer required.
-    if (!$err && oauth_ready()) {
-      $conf->param('NETATMO.PASSWORD','');
-      $conf->param('NETATMO.AUTH_MODE','oauth');
-      unlink "$datafolder/netatmo_cookies.json" if -e "$datafolder/netatmo_cookies.json";
+    unless ($err) {
+      eval { save_config($conf,$cfgfile); };
+      if ($@) { $err='Konfiguration konnte nicht gespeichert werden. Bereits gespeicherte OAuth-Daten bleiben erhalten.'; }
+      else { $msg='Einstellungen gespeichert.'; }
     }
-    $conf->save(); chmod 0600,$cfgfile; $msg='Einstellungen gespeichert.' unless $err;
+    if ($err) { $conf=Config::Simple->new($cfgfile) or die "Config fehlt"; }
   }
 }
 
   }
 
-if (($page eq 'udp') && param('save_udp')) {
+if ($is_post && ($page eq 'udp') && param('save_udp')) {
   if (!csrf_ok()) { $err='Sicherheitsprüfung fehlgeschlagen. Seite neu laden und erneut versuchen.'; }
   else {
   my $disc=read_json("$datafolder/discovered_udp.json",{});
-  my $current=read_json("$home/config/plugins/$psubfolder/udp_selection.json",{});
+  # Same lock as the worker (netatmo_lib.add_new_selection_keys).
+  my $selfile="$home/config/plugins/$psubfolder/udp_selection.json";
+  my $lk=lock_file("$selfile.flock");
+  my $current=read_json($selfile,{});
+  $current={} unless ref($current) eq "HASH";
   my %sel=%$current;
   for my $k (sort keys %$disc) {
     my $v=param(udp_form_field($k));
@@ -141,15 +193,16 @@ if (($page eq 'udp') && param('save_udp')) {
     $sel{$k}=($v eq '1') ? JSON::PP::true : JSON::PP::false;
   }
   unless ($err) {
-    eval { write_json("$home/config/plugins/$psubfolder/udp_selection.json",\%sel); };
-    $err=$@ if $@;
+    eval { write_json($selfile,\%sel); };
+    $err='UDP-Auswahl konnte nicht gespeichert werden.' if $@;
     $msg='UDP-Auswahl gespeichert.' unless $err;
   }
+  close $lk;
 }
 
   }
 
-if (($page eq 'udp') && param('save_replacements')) {
+if ($is_post && ($page eq 'udp') && param('save_replacements')) {
   if (!csrf_ok()) { $err='Sicherheitsprüfung fehlgeschlagen. Seite neu laden und erneut versuchen.'; }
   else {
     my %types=(temperature=>'TEMPERATURE',humidity=>'HUMIDITY',co2=>'CO2',pressure=>'PRESSURE',noise=>'NOISE',rain=>'RAIN',wind=>'WIND',direction=>'DIRECTION',battery=>'BATTERY',radio=>'RADIO',trend=>'TREND',other=>'OTHER');
@@ -163,13 +216,16 @@ if (($page eq 'udp') && param('save_replacements')) {
     }
     if (!$err) {
       for my $key (keys %vals) { $conf->param('NETATMO.STALE_VAL_'.$key,$vals{$key}); }
-      $conf->save(); chmod 0600,$cfgfile;
-      $msg='Ersatzwerte gespeichert.';
+      eval { save_config($conf,$cfgfile); };
+      if ($@) { $err='Ersatzwerte konnten nicht gespeichert werden.'; $conf=Config::Simple->new($cfgfile) or die "Config fehlt"; }
+      else { $msg='Ersatzwerte gespeichert.'; }
     }
   }
 }
 
-if ($page eq 'sync' && param('run')) {
+close $conf_lock if defined $conf_lock;
+
+if ($is_post && $page eq 'sync' && param('run')) {
   if (!csrf_ok()) { $err='Sicherheitsprüfung fehlgeschlagen. Seite neu laden und erneut versuchen.'; }
   else {
   my $worker="$datafolder/netatmo.py"; my $log="$logfolder/netatmo-weather-connect.log";
@@ -191,7 +247,7 @@ if (ref($gj->{Miniserver}) eq 'HASH') {
 }
 if (!@minis) { my $general=Config::Simple->new("$home/config/system/general.cfg"); if ($general) { my $n=$general->param('BASE.MINISERVERS')||0; for(my $i=1;$i<=$n;$i++){ push @minis,[$i,$general->param("MINISERVER$i.NAME")||"Miniserver $i",$general->param("MINISERVER$i.IPADDRESS")||'']; } } }
 
-if ($page eq 'udptest' && param('test')) {
+if ($is_post && $page eq 'udptest' && param('test')) {
   if (!csrf_ok()) { $err='Sicherheitsprüfung fehlgeschlagen. Seite neu laden und erneut versuchen.'; }
   else {
   my $ms=cv('MINISERVER','1'); my ($m)=grep { $_->[0] eq $ms } @minis; my $port=cv('UDPPORT','5005');
@@ -211,7 +267,7 @@ if (-e $versionfile && open(my $vf,'<',$versionfile)) {
   close $vf;
   if (defined $v) {
     $v =~ s/[\r\n\s]+$//;
-    $version=$v if $v =~ /^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?$/;
+    $version=$v if $v =~ /^\d+\.\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?$/;
   }
 }
 my $status=read_json("$datafolder/status.json",{});
@@ -266,7 +322,7 @@ if ($page eq 'status') {
   print '<div class="status-section"><h3>Plugin & Verbindung</h3><div class="grid">';
   print '<div class="stat"><b>Plugin</b>'.(cv('ENABLED','0') eq '1'?'<span class="ok">Aktiv</span>':'<span class="bad">Inaktiv</span>').'</div>';
   print '<div class="stat"><b>Netatmo API</b>'.(defined $api ? ($api?'<span class="ok">Erreichbar</span>':'<span class="bad">Fehler</span>'):'—').'</div>';
-  print '<div class="stat"><b>Authentifizierung</b>'.($oauth?'<span class="ok">OAuth / Refresh aktiv</span>':'<span class="bad">Legacy – OAuth einrichten</span>');
+  print '<div class="stat"><b>Authentifizierung</b>'.($oauth?'<span class="ok">OAuth / Refresh aktiv</span>':'<span class="bad">Nicht eingerichtet – OAuth in den Einstellungen eintragen</span>');
   if ($oauth && $status->{oauth_token_expires_at}) { print '<br><span class="muted">Access Token bis: '.fmt_time($status->{oauth_token_expires_at}).'</span>'; }
   print '</div>';
   print '<div class="stat"><b>Heartbeat</b>'.$hbtxt.(cv('HEARTBEAT','1') eq '1' ? '<br><span class="muted">Zuletzt gesendet: '.fmt_time($status->{heartbeat_last_sent}).'<br>Status: '.(defined($status->{heartbeat_state}) ? esc($status->{heartbeat_state}) : '—').'<br>API-Fehler in Folge: '.esc($status->{heartbeat_failures}||0).' / '.esc(cv('HEARTBEAT_FAILURE_THRESHOLD','3')).'</span>' : '').'</div>';
@@ -275,7 +331,7 @@ if ($page eq 'status') {
   print '<div class="status-section"><h3>Datenaktualität</h3><div class="grid">';
   print '<div class="stat"><b>Letzter erfolgreicher API-Abruf</b>'.fmt_time($status->{last_success}).'</div>';
   print '<div class="stat"><b>Letzte aktuelle Messung</b>'.fmt_time($status->{last_current_measurement}).'<br><span class="muted">Alter: '.fmt_age($status->{last_current_measurement}).'</span></div>';
-  print '<div class="stat"><b>Aktuelle / veraltete Werte</b>'.esc($status->{values_current}||0).' / '.esc($status->{values_stale}||0).'</div>';
+  print '<div class="stat"><b>Aktuelle / veraltete Werte</b>'.esc($status->{values_current}||0).' / '.esc($status->{values_stale}||0).'<br><span class="muted">Übersprungene ungültige Werte: '.esc($status->{values_skipped}||0).'</span></div>';
   print '<div class="stat"><b>Aktualitätsgrenze</b>'.esc(cv('STALE_MINUTES','15')).' min</div>';
   print '</div></div>';
 
@@ -313,11 +369,11 @@ elsif ($page eq 'settings') {
   print '<div class="row"><label>Refresh Token</label><input type="password" name="refresh_token" value="" placeholder="'.($oa->{refresh_token}?'Gespeichert – leer lassen zum Beibehalten':'Refresh Token').'" autocomplete="off"></div>';
   print '<p class="muted">Benötigter Scope: <code>read_station</code>. Tokens und Client Secret werden niemals offen angezeigt oder protokolliert.</p></div>';
   if (!$ord) {
-    print '<div class="card" style="box-shadow:none"><h3>Migration / Legacy-Anmeldung</h3><p class="muted">Nur bis OAuth eingerichtet ist. Danach wird das gespeicherte Passwort automatisch entfernt.</p>';
-    print '<div class="row"><label>Netatmo Benutzer</label><input name="username" value="'.esc(cv('USERNAME','')).'" autocomplete="username"></div>';
-    print '<div class="row"><label>Netatmo Passwort</label><input type="password" name="password" value="" placeholder="Gespeichert – leer lassen zum Beibehalten" autocomplete="new-password"></div></div>';
-  } else {
-    print '<input type="hidden" name="username" value="'.esc(cv('USERNAME','')).'">';
+    print '<div class="card" style="box-shadow:none"><h3>OAuth einrichten</h3><ol class="muted">'
+      .'<li>Auf <code>dev.netatmo.com</code> unter „My apps“ eine App anlegen.</li>'
+      .'<li>Client ID und Client Secret oben eintragen.</li>'
+      .'<li>Im „Token generator“ der App den Scope <code>read_station</code> wählen, Token erzeugen und Access- sowie Refresh-Token oben eintragen.</li>'
+      .'</ol><p class="muted">Das Netatmo-Kontopasswort wird nicht benötigt und nicht gespeichert.</p></div>';
   }
   print '<div class="row"><label>Loxone Miniserver</label><select name="miniserver">'; my $cur=cv('MINISERVER','1'); $cur=~s/MINISERVER//; for my $m(@minis){print '<option value="'.$m->[0].'"'.($cur eq $m->[0]?' selected':'').'>'.esc($m->[1]).' ('.esc($m->[2]).')</option>';} print '</select></div>';
   print '<div class="row"><label>UDP aktiv</label><select name="udpenabled"><option value="1"'.($ue eq '1'?' selected':'').'>Ja</option><option value="0"'.($ue ne '1'?' selected':'').'>Nein</option></select></div>';
@@ -333,7 +389,7 @@ elsif ($page eq 'settings') {
 }
 elsif ($page eq 'udp') {
   my $disc=read_json("$datafolder/discovered_udp.json",{}); my $sel=read_json("$home/config/plugins/$psubfolder/udp_selection.json",{});
-  print '<div class="card"><h2>UDP-Werte</h2><p class="muted">Bestehendes Format bleibt unverändert: <code>[Station].[Modul].[Sensor]=[Wert]</code></p>';
+  print '<div class="card"><h2>UDP-Werte</h2><p class="muted">Bestehendes Format: <code>[Station].[Modul].[Sensor]=[Wert]</code>. Senderadresse im virtuellen UDP-Eingang auf die LoxBerry-IP begrenzen.</p>';
   if(!keys %$disc){print '<p>Noch keine Werte erkannt. Bitte zuerst „Jetzt abrufen“ ausführen.</p>';} else { print '<form method="post"><input type="hidden" name="page" value="udp"><input type="hidden" name="save_udp" value="1"><input type="hidden" name="csrf" value="'.esc($csrf).'"><div class="udp-list">'; for my $k(sort keys %$disc){my $on=exists($sel->{$k})?$sel->{$k}:1; my $id='udp_'.unpack('H*',encode_utf8($k)); my $field=udp_form_field($k); print '<div class="udpitem"><span class="udp-key">'.esc($k).'</span><span><input type="hidden" id="'.esc($id).'" name="'.esc($field).'" value="'.($on?'1':'0').'"><button class="nw-switch" type="button" data-target="'.esc($id).'" data-on="'.($on?'1':'0').'" aria-label="UDP-Wert '.($on?'aktiv':'inaktiv').'" title="'.($on?'Aktiv':'Inaktiv').'"></button></span></div>';} print '</div><br><button class="btn" type="submit">UDP-Auswahl speichern</button></form><script>document.querySelectorAll(".nw-switch").forEach(function(b){b.addEventListener("click",function(){var i=document.getElementById(b.dataset.target);var on=i.value==="1"?"0":"1";i.value=on;b.dataset.on=on;b.title=on==="1"?"Aktiv":"Inaktiv";b.setAttribute("aria-label","UDP-Wert "+(on==="1"?"aktiv":"inaktiv"));});});</script>'; }
   print '<div class="card"><details><summary style="cursor:pointer;font-weight:700;padding:8px 0">Ersatzwerte bei veralteten Messdaten konfigurieren</summary><h3>Ersatzwerte bei veralteten Messdaten</h3>';
   print '<p class="muted">Bei Überschreitung der Aktualitätsgrenze wird unter dem bestehenden UDP-Namen ein typabhängiger Ersatzwert gesendet. Diese Werte erscheinen auch in Loxone-Statistiken. Zeitstempel werden nicht künstlich ersetzt. Digitale Erreichbarkeit wird immer als 0 gesendet.</p>';
@@ -362,7 +418,7 @@ elsif ($page eq 'log') {
   if(-e $lf && open(my $h,'<:encoding(UTF-8)',$lf)) {
     my @l=<$h>; close $h; @l=@l[-300..-1] if @l>300; $txt=join('',@l);
   }
-  print '<div class="card"><h2>Log</h2><p>Detailgrad: ' . esc(cv('LOG_LEVEL','INFO')) . ' · Letzte 300 Zeilen je Datei</p><p><a href="?page=log">Aktuelles Log</a> | <a href="?page=log&amp;previous=1">Vorheriges Log (.1)</a></p><pre>'.esc($txt).'</pre></div>';
+  print '<div class="card"><h2>Log</h2><p>Detailgrad: ' . esc(cv('LOG_LEVEL','INFO')) . ' · Letzte 300 Zeilen je Datei</p><p class="muted">Stations-/Modulnamen können private Adressen enthalten. Vor dem Teilen von Logs und UDP-Listen persönliche Angaben entfernen.</p><p><a href="?page=log">Aktuelles Log</a> | <a href="?page=log&amp;previous=1">Vorheriges Log (.1)</a></p><pre>'.esc($txt).'</pre></div>';
 }
 print '</div>';
 

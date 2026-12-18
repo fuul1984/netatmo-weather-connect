@@ -6,21 +6,45 @@ from contextlib import contextmanager
 from logging.handlers import RotatingFileHandler
 import json
 import os
+import re
+import unicodedata
+from decimal import Decimal, DecimalException
 import socket
 import tempfile
 import time
-from datetime import datetime
 
 PLUGIN_FOLDER = "netatmo-weather-connect"
 LOX_EPOCH = 1230768000
+UPGRADE_GUARD_SECONDS = 600
 
 
 class NetatmoConfigError(RuntimeError):
     pass
 
 
+_LB_DEFAULTS = {
+    "LBPCONFIG": ("config", "plugins"),
+    "LBPDATA": ("data", "plugins"),
+    "LBPLOG": ("log", "plugins"),
+    "LBSCONFIG": ("config", "system"),
+}
+
+
 def lbpath(name, fallback=None):
-    return os.getenv(name, fallback or os.getcwd())
+    """LoxBerry path from the environment, else derived from LBHOMEDIR.
+
+    Never fall back to the current working directory: a cron/CGI call without
+    environment would otherwise silently create plugin data in an arbitrary place.
+    """
+    value = os.getenv(name)
+    if not value and fallback:
+        value = fallback
+    if not value and name in _LB_DEFAULTS:
+        value = os.path.join(os.getenv("LBHOMEDIR") or os.getenv("LBHOME") or "/opt/loxberry", *_LB_DEFAULTS[name])
+    if not value or not os.path.isabs(value):
+        raise NetatmoConfigError("LoxBerry-Pfadvariable fehlt oder ist nicht absolut: " + name)
+    return value
+
 
 
 def config_path():
@@ -29,6 +53,20 @@ def config_path():
 
 def data_dir():
     return os.path.join(lbpath("LBPDATA"), PLUGIN_FOLDER)
+
+
+def upgrade_in_progress(now=None):
+    """An upgrade guard lives outside the replaced plugin directory.
+
+    Expire it automatically after a bounded installation failure; never
+    leave a permanent disable flag or daemon behind.
+    """
+    path = os.path.join(lbpath("LBPDATA"), "." + PLUGIN_FOLDER + ".upgrade")
+    try:
+        age = (time.time() if now is None else now) - os.stat(path).st_mtime
+    except FileNotFoundError:
+        return False
+    return -60 <= age < UPGRADE_GUARD_SECONDS
 
 
 def log_dir():
@@ -41,10 +79,10 @@ def read_config(path=None):
     if not cfg.has_section("NETATMO"):
         cfg.add_section("NETATMO")
     defaults = {
-        "ENABLED":"0", "USERNAME":"", "PASSWORD":"", "MINISERVER":"1",
+        "ENABLED":"0", "MINISERVER":"1",
         "UDPPORT":"5005", "LOCALTIME":"1", "INTERVAL":"5", "UDPENABLED":"1",
         "HEARTBEAT":"1", "HEARTBEAT_KEY":"Netatmo.Heartbeat", "HEARTBEAT_FAILURE_THRESHOLD":"3", "STALE_MINUTES":"15",
-        "SEND_MODE":"all", "LOG_MAX_KB":"2560", "LOG_LEVEL":"INFO", "AUTH_MODE":"auto", "CHANGES_RESEND_MINUTES":"10",
+        "SEND_MODE":"all", "LOG_MAX_KB":"2560", "LOG_LEVEL":"INFO", "AUTH_MODE":"oauth", "CHANGES_RESEND_MINUTES":"10",
         "STALE_VAL_TEMPERATURE":"-30",
         "STALE_VAL_HUMIDITY":"-1",
         "STALE_VAL_CO2":"300",
@@ -144,7 +182,7 @@ def miniserver_ip(cfg):
             return ms.get("Ipaddress") or ms.get("IPAddress"), ms.get("Name", "Miniserver " + msid)
     general_cfg = os.path.join(lbpath("LBSCONFIG"), "general.cfg")
     if os.path.exists(general_cfg):
-        gc = configparser.ConfigParser(); gc.read(general_cfg)
+        gc = configparser.ConfigParser(interpolation=None); gc.read(general_cfg)
         section = "MINISERVER" + msid
         if gc.has_section(section):
             return gc.get(section, "IPADDRESS", fallback=""), gc.get(section, "NAME", fallback=section)
@@ -153,15 +191,24 @@ def miniserver_ip(cfg):
 
 def is_stale(ts, stale_minutes, now=None):
     try:
+        if isinstance(ts, bool) or not re.fullmatch(r"[0-9]{1,12}", str(ts)):
+            return True
         ts = int(ts)
-    except Exception:
+    except (TypeError, ValueError):
         return True
     now = int(now or time.time())
-    return ts <= 0 or now - ts > int(stale_minutes) * 60
+    return ts <= 0 or ts > now + 300 or now - ts > int(stale_minutes) * 60
 
 
 def lox_time(epoch, localtime):
-    epoch=int(epoch)
+    if isinstance(epoch, bool):
+        raise ValueError("Ungültiger Zeitstempel")
+    text = str(epoch)
+    if not re.fullmatch(r"[0-9]{1,12}", text):
+        raise ValueError("Ungültiger Zeitstempel")
+    epoch = int(text)
+    if not 0 < epoch <= 4102444800:
+        raise ValueError("Ungültiger Zeitstempel")
     if localtime:
         lt=time.localtime(epoch)
         epoch += getattr(lt, "tm_gmtoff", 0)
@@ -174,6 +221,10 @@ def normalize_value(sensor, raw, localtime=False):
         return str(lox_time(raw, localtime))
     if low in ("pressure_trend","temp_trend"):
         return {"up":"1","down":"-1","stable":"0"}.get(str(raw).lower(), str(raw))
+    if low == "reachable":
+        if not isinstance(raw, bool) and (type(raw) is not int or raw not in (0,1)):
+            raise ValueError("Ungültiger Erreichbarkeitswert")
+        return "1" if raw else "0"
     if isinstance(raw, bool):
         return "1" if raw else "0"
     return str(raw)
@@ -214,10 +265,10 @@ def stale_replacement(sensor, cfg):
     else:
         kind = "OTHER"
     value = cfg.get("NETATMO", "STALE_VAL_" + kind)
-    import re
-    if not re.fullmatch(r"-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)", value.strip()):
-        raise NetatmoConfigError("Ungültiger numerischer Ersatzwert für " + kind)
-    return value.strip()
+    try:
+        return safe_value(value)
+    except ValueError as exc:
+        raise NetatmoConfigError("Ungültiger numerischer Ersatzwert für " + kind) from exc
 
 
 def log_level(cfg):
@@ -279,13 +330,46 @@ def last_udp_sent_path():
     return os.path.join(data_dir(), "last_udp_sent.json")
 
 
+# No rewriting of unsafe keys: that can collide with another configured input.
 def safe_key_part(v):
-    # Preserve legacy names; only strip UDP control characters.
-    return str(v).replace("\r", "").replace("\n", "").replace("\x00", "")
+    if not isinstance(v, str) or not v or len(v.encode("utf-8")) > 512:
+        raise ValueError("Ungültiger UDP-Name")
+    if "=" in v or any(unicodedata.category(ch).startswith("C") or ch in "\u2028\u2029" for ch in v):
+        raise ValueError("Ungültiger UDP-Name")
+    return v
+
+
+_NUMERIC = re.compile(r"-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?")
+
+
+def safe_value(v):
+    s = str(v).strip()
+    if len(s)>64 or not _NUMERIC.fullmatch(s):
+        raise ValueError("Nicht numerischer Messwert")
+    try:
+        n = Decimal(s)
+        if not n.is_finite() or (n and not -15 <= n.adjusted() <= 15):
+            raise ValueError("Numerischer Messwert ausserhalb des Darstellungsbereichs")
+        if "e" in s.lower():
+            if abs(int(s.lower().split("e")[1])) > 30:
+                raise ValueError("Ungültiger Exponent")
+            return format(n, "f") if n else "0"
+        return s
+    except (DecimalException, OverflowError) as exc:
+        raise ValueError("Ungültiger Messwert") from exc
+
+
+
+def heartbeat_key(cfg):
+    key = cfg.get("NETATMO", "HEARTBEAT_KEY", fallback="Netatmo.Heartbeat")
+    try:
+        return safe_key_part(key)
+    except ValueError as exc:
+        raise NetatmoConfigError("Ungültiger Heartbeat-Name") from exc
 
 
 def udp_message(home, module, sensor, value):
-    return f"{safe_key_part(home)}.{safe_key_part(module)}.{safe_key_part(sensor)}={value}"
+    return f"{safe_key_part(home)}.{safe_key_part(module)}.{safe_key_part(sensor)}={safe_value(value)}"
 
 
 class UdpSender:
@@ -295,7 +379,10 @@ class UdpSender:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
     def send(self, message):
-        data = message.encode("utf-8")
+        key, sep, value = message.partition("=")
+        if not sep or safe_key_part(key) != key:
+            raise ValueError("Ungültiges UDP-Telegramm")
+        data = (key + "=" + safe_value(value)).encode("utf-8")
         sent = self.sock.sendto(data, (self.ip, self.port))
         if sent != len(data):
             raise RuntimeError(f"UDP unvollständig gesendet: {sent}/{len(data)} Bytes")
@@ -313,11 +400,37 @@ def send_udp(message, ip, port):
 
 
 def load_selection():
-    return load_json(selection_path(), {})
+    obj = load_json(selection_path(), {})
+    return obj if isinstance(obj, dict) else {}
 
 
 def save_selection(selection):
     atomic_write_json(selection_path(), selection)
+
+
+def selection_lock_path():
+    # Shared with index.cgi (save_udp) so both writers serialize.
+    return selection_path() + ".flock"
+
+
+def add_new_selection_keys(keys):
+    """Add newly discovered keys (default: selected) without overwriting choices
+    the user saved in the web UI while the worker was running."""
+    keys = list(keys)
+    if not keys:
+        return 0
+    with file_mutex(selection_lock_path()):
+        current = load_selection()
+        if not isinstance(current, dict):
+            current = {}
+        added = 0
+        for k in keys:
+            if k not in current:
+                current[k] = True
+                added += 1
+        if added:
+            save_selection(current)
+        return added
 
 
 def selection_for(key, discovered, selection=None):
@@ -325,7 +438,7 @@ def selection_for(key, discovered, selection=None):
     if key not in sel:
         sel[key] = True
         if selection is None:
-            save_selection(sel)
+            add_new_selection_keys([key])
     discovered[key] = bool(sel.get(key, True))
     return bool(sel.get(key, True))
 
